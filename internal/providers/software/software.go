@@ -36,6 +36,7 @@ var (
 var (
 	DomainPackages       = compose.Domain{ID: "rpm-package", Label: "RPM package"}
 	DomainPackageGroups  = compose.Domain{ID: "package-group", Label: "package group"}
+	DomainSystemGroups   = compose.Domain{ID: "system-group", Label: "system group"}
 	DomainUnits          = compose.Domain{ID: "systemd-unit", Label: "systemd unit"}
 	DomainRepositories   = compose.Domain{ID: "rpm-repository", Label: "RPM repository"}
 	DomainAptSources     = compose.Domain{ID: "apt-source", Label: "APT source"}
@@ -55,6 +56,7 @@ var (
 	pkgRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
 	groupRE  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 	unitRE   = regexp.MustCompile(`^[A-Za-z0-9@_.:-]+\.(service|socket|timer|path)$`)
+	sysGrpRE = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 	repoIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]*$`)
 	// aptIDRE is stricter than repoIDRE on purpose: apt ignores a file in
 	// sources.list.d whose name carries anything but letters, digits, dots,
@@ -135,12 +137,26 @@ func checksum(sum string) error {
 // composed onto, and asking a platform for the other manager's kind is a gap the
 // composition reports (invariant 9).
 type PackageSetSpec struct {
-	Groups          []string      `json:"groups,omitempty"`
-	Packages        []string      `json:"packages,omitempty"`
-	Repositories    []string      `json:"repositories,omitempty"`
-	AptRepositories []string      `json:"aptRepositories,omitempty"`
-	EnableUnits     []string      `json:"enableUnits,omitempty"`
-	RpmFiles        []RpmFileSpec `json:"rpmFiles,omitempty"`
+	Groups          []string          `json:"groups,omitempty"`
+	Packages        []string          `json:"packages,omitempty"`
+	Repositories    []string          `json:"repositories,omitempty"`
+	AptRepositories []string          `json:"aptRepositories,omitempty"`
+	EnableUnits     []string          `json:"enableUnits,omitempty"`
+	RpmFiles        []RpmFileSpec     `json:"rpmFiles,omitempty"`
+	SystemGroups    []SystemGroupSpec `json:"systemGroups,omitempty"`
+}
+
+// SystemGroupSpec declares a group the image must carry with a fixed GID. A
+// package whose %post creates a group and marks a binary setgid resolves the
+// name through /etc/group at install time, so the number it gets then is the
+// one the binary keeps; declaring it keeps the build and the runtime equal and
+// a regenerated /etc/group recreates the same number (issue #547).
+//
+// The GID must be above 1000: 1000 belongs to the first human account, and a
+// group there would make the account take a different number on first boot.
+type SystemGroupSpec struct {
+	Name string `json:"name"`
+	GID  int    `json:"gid"`
 }
 
 // RpmFileSpec is a signed RPM downloaded without a repository.
@@ -210,6 +226,19 @@ func (packageSet) Decode(res *model.Resource) error {
 			errs.Add(model.Errorf(res, "invalid systemd unit %q (expected .service, .socket, .timer or .path)", u))
 		}
 	}
+	seenGID := map[int]string{}
+	for i, g := range s.SystemGroups {
+		if !sysGrpRE.MatchString(g.Name) {
+			errs.Add(model.Errorf(res, "systemGroups[%d].name %q is not a valid group name", i, g.Name))
+		}
+		if g.GID <= 1000 || g.GID > 60000 {
+			errs.Add(model.Errorf(res, "systemGroups[%d].gid %d must be between 1001 and 60000: 1000 belongs to the first human account", i, g.GID))
+		}
+		if other, ok := seenGID[g.GID]; ok {
+			errs.Add(model.Errorf(res, "systemGroups[%d].gid %d is already used by %q", i, g.GID, other))
+		}
+		seenGID[g.GID] = g.Name
+	}
 	obj := &PackageSetObject{PackageSetSpec: s}
 	seen := map[string]bool{}
 	for i, f := range s.RpmFiles {
@@ -261,6 +290,9 @@ func (packageSet) Contribute(res *model.Resource, s *compose.Scope) error {
 	}
 	for _, u := range spec.EnableUnits {
 		s.AddMember(DomainUnits, u)
+	}
+	for _, g := range spec.SystemGroups {
+		s.AddKeyed(DomainSystemGroups, g.Name, g, fmt.Sprintf("gid %d", g.GID))
 	}
 	for _, f := range spec.Files {
 		s.AddKeyed(DomainRpmFiles, f.URL, f, fmt.Sprintf("sha256 %s, gpg key sha256 %s", f.SHA256, f.GPGKeySHA256))

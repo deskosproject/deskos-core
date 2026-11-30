@@ -964,6 +964,25 @@ func containerfile(p *plan.Plan, hasRepos, hasRootfs bool, mgr pkgManager) []byt
 		w("\n# Package repositories\nCOPY %s/ /\n", reposDir)
 	}
 
+	// Groups whose number a setgid binary depends on are created before the
+	// first transaction: a package's %post resolves the name through /etc/group
+	// and the number it gets then is the one the binary keeps. The sysusers file
+	// travels separately, so a regenerated /etc/group recreates the same numbers
+	// at boot (issue #547).
+	if len(a.SystemGroups) > 0 {
+		w("\n# System groups with fixed GIDs, before any package scriptlet runs\n")
+		w("RUN set -eu; \\\n")
+		for _, g := range a.SystemGroups {
+			// The name is validated by the schema; the number is an int. Both are
+			// written unquoted so the step reads like the command it is.
+			w("    if getent group %s >/dev/null 2>&1; then \\\n", g.Name)
+			w("        [ \"$(getent group %s | cut -d: -f3)\" = %d ] || { echo %s >&2; exit 1; }; \\\n",
+				g.Name, g.GID, shq("group "+g.Name+" exists with another gid"))
+			w("    else groupadd -g %d %s; fi; \\\n", g.GID, g.Name)
+		}
+		w("    true\n")
+	}
+
 	if len(a.PackageGroups) > 0 {
 		w("\n# Package groups\n")
 		pkgTransaction(w, mgr, nil, mgr.groupInstall, groupArgs(mgr, a.PackageGroups))

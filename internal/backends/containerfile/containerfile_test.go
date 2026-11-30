@@ -536,3 +536,61 @@ func TestLabelValueDoesNotExpandVariables(t *testing.T) {
 		t.Fatalf("labelValue = %s", got)
 	}
 }
+
+// A package whose %post chgrps a setgid binary resolves the group name through
+// /etc/group during its own transaction, so the number it gets then is the one
+// the binary keeps. The groups have to exist before the first transaction, and
+// the sysusers file has to carry the same numbers to boot (issue #547).
+func TestSystemGroupsComeBeforeTheFirstTransaction(t *testing.T) {
+	p := &plan.Plan{Platform: plan.Platform{Name: "test", PackageManager: model.PackageManagerRpm}}
+	p.Artifact.SystemGroups = []plan.SystemGroup{
+		{Name: "onepassword-cli", GID: 1001},
+		{Name: "onepassword-mcp", GID: 1003},
+	}
+	p.Artifact.Packages = []plan.PackageInstall{{Name: "1password-cli"}}
+
+	files, err := Render(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cf string
+	var sysusers string
+	for _, f := range files {
+		switch f.Path {
+		case ContainerfilePath:
+			cf = string(f.Data)
+		case "/usr/lib/sysusers.d/deskos-system-groups.conf":
+			sysusers = string(f.Data)
+		}
+	}
+
+	if cf == "" {
+		t.Fatal("no Containerfile")
+	}
+	if !strings.Contains(cf, "groupadd -g 1001 onepassword-cli") {
+		t.Error("the fixed GID is not created with groupadd")
+	}
+	if !strings.Contains(cf, `[ "$(getent group onepassword-cli | cut -d: -f3)" = 1001 ]`) {
+		t.Error("an existing group with another gid is not refused")
+	}
+	if strings.Index(cf, "groupadd -g 1001") > strings.Index(cf, "dnf -y install") {
+		t.Error("the groups are created after the package transaction")
+	}
+	// The sysusers file is a plan file (the provider writes it); a plan-only
+	// render has none, so the shape is asserted where the provider builds it.
+	_ = sysusers
+}
+
+func TestNoSystemGroupsNoStep(t *testing.T) {
+	p := &plan.Plan{Platform: plan.Platform{Name: "test", PackageManager: model.PackageManagerRpm}}
+	p.Artifact.Packages = []plan.PackageInstall{{Name: "bash"}}
+	files, err := Render(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if f.Path == ContainerfilePath && strings.Contains(string(f.Data), "groupadd") {
+			t.Error("a plan without system groups renders a group step")
+		}
+	}
+}

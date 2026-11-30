@@ -12,6 +12,7 @@ units:
 | `groups`, `packages` | group names; package names | one of `groups`, `packages`, `rpmFiles` |
 | `repositories`, `aptRepositories` | `RpmRepository` / `AptRepository` names | includes the repository; neither pins resolution |
 | `enableUnits`, `rpmFiles[].url`, `.sha256`, `.gpgKeyFile` | `*.service` etc.; https URL; `sha256:<64 hex>`; relative path | signed RPMs published without a repository |
+| `systemGroups[].name`, `.gid` | group name; 1001-60000 | created with `groupadd -g` before the first package transaction, and written to `sysusers.d` so a regenerated `/etc/group` keeps the number |
 
 The foundation names its metapackage group and no packages: the base already
 carries what a desktop needs. A browser, firewall and application channel belong
@@ -19,6 +20,16 @@ to a platform or organization (`PackageSet/rhel-family`), since composition
 unions sets and offers no removal (ADR 0003), so the foundation would impose
 them everywhere (ADR 0014). `rpmFiles` needs a non-floating https URL, the
 SHA-256 and `gpgKeyFile` in the resource root, or the build fails.
+
+`systemGroups` exists for packages whose `%post` creates a group and marks a
+binary setgid. The scriptlet resolves the group name through `/etc/group` while
+it runs, so the number the binary keeps is whatever the build root had free, and
+a machine where the human account was created first resolves the same name to
+another number. The consumer verifies the peer with `SO_PEERCRED`, which sees
+only the effective GID, so the mismatch is fatal and no group membership fixes
+it. Declaring the group pins the number in both places: the build creates it
+before the transaction, and the rendered `sysusers.d` file recreates it at boot.
+1000 is refused because it belongs to the first human account.
 
 ## `RpmRepository`
 

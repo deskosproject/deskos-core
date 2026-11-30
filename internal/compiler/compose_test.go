@@ -1565,3 +1565,75 @@ func fileData(t *testing.T, files []containerfile.File, path string) []byte {
 	t.Fatalf("%s not rendered", path)
 	return nil
 }
+
+// A PackageSet can declare system groups with fixed GIDs. The build creates
+// them before the first transaction and the image carries a sysusers file with
+// the same numbers, so a package that chgrps a setgid binary in its %post keeps
+// the number at build time and finds it again after a boot (issue #547).
+func TestSystemGroupsReachThePlanAndTheSysusersFile(t *testing.T) {
+	const ps = `apiVersion: software.deskos.org/v1alpha1
+kind: PackageSet
+metadata:
+  name: ps
+spec:
+  packages: [bash]
+  systemGroups:
+    - {name: onepassword-cli, gid: 1001}
+    - {name: onepassword-mcp, gid: 1003}
+`
+	f := fixture{
+		"platform.yaml": platformYAML,
+		"ps.yaml":       ps,
+		"p.yaml":        profile("p", "organization", "PackageSet/ps"),
+		"ws.yaml":       workstation("ws", "p"),
+	}
+	p := mustPlan(t, "ws", f.dir(t))
+
+	want := map[string]int{"onepassword-cli": 1001, "onepassword-mcp": 1003}
+	got := map[string]int{}
+	for _, g := range p.Artifact.SystemGroups {
+		got[g.Name] = g.GID
+	}
+	if len(got) != len(want) {
+		t.Fatalf("system groups = %v, want %v", got, want)
+	}
+	for name, gid := range want {
+		if got[name] != gid {
+			t.Errorf("system group %s = %d, want %d", name, got[name], gid)
+		}
+	}
+
+	var sysusers string
+	for _, f := range p.Artifact.GeneratedFiles {
+		if strings.HasSuffix(f.Path, "/sysusers.d/deskos-system-groups.conf") {
+			sysusers = f.Content
+		}
+	}
+	if !strings.Contains(sysusers, "g onepassword-cli 1001\n") || !strings.Contains(sysusers, "g onepassword-mcp 1003\n") {
+		t.Errorf("sysusers file = %q", sysusers)
+	}
+}
+
+func TestSystemGroupsRefuseTheFirstAccountGID(t *testing.T) {
+	const ps = `apiVersion: software.deskos.org/v1alpha1
+kind: PackageSet
+metadata:
+  name: ps
+spec:
+  packages: [bash]
+  systemGroups:
+    - {name: onepassword-cli, gid: 1000}
+`
+	f := fixture{
+		"platform.yaml": platformYAML,
+		"ps.yaml":       ps,
+		"p.yaml":        profile("p", "organization", "PackageSet/ps"),
+		"ws.yaml":       workstation("ws", "p"),
+	}
+	_, err := planOf(t, "ws", f.dir(t))
+	// The schema refuses it first (minimum 1001); the provider repeats the reason
+	// for a plan that reaches it another way.
+	if err == nil || !strings.Contains(err.Error(), "gid") {
+		t.Errorf("plan = %v, want the 1000 refusal", err)
+	}
+}
