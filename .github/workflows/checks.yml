@@ -10,6 +10,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # A pull request that is pushed again supersedes its own validate run: the
+  # old one still reports if it is left running, and the suite is expensive.
+  # release.yml reuses this workflow through workflow_call, so cancellation is
+  # limited to pull_request events and a release run is never cancelled.
+  group: checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   validate:
     # Cheap checks only: no image builds, registry logins or QEMU.
@@ -47,6 +55,13 @@ jobs:
         run: python3 -m unittest discover -s tests/artifacts
       - name: workflow YAML GitHub would accept
         run: python3 -m unittest discover -s tests/workflows
+      - name: docs links
+        # `make check` runs this, and the required job had no step for it: a
+        # dead relative link or a bad anchor merged green.
+        run: make links
+      - name: docs style
+        # The mechanical part of docs/style.md: em dashes and filler words.
+        run: make style
       - name: build deskosctl
         run: go build -o bin/deskosctl ./cmd/deskosctl
       - name: validate resources and examples
