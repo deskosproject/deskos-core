@@ -65,6 +65,12 @@ type Artifact struct {
 	AptRepositories []AptRepository       `json:"aptRepositories"`
 	PackageGroups   []PackageGroupInstall `json:"packageGroups"`
 	Packages        []PackageInstall      `json:"packages"`
+	// SystemGroups must exist with these numbers before any package installs.
+	// A package that creates a group in its %post and chgrps a setgid binary to
+	// it resolves the name through /etc/group, so the number it gets at build
+	// time is the number the binary keeps; declaring the GID makes the build and
+	// the runtime agree (issue #547).
+	SystemGroups []SystemGroup `json:"systemGroups,omitempty"`
 	// PackageManifest is the set the platform's groups must resolve to, sorted.
 	// The build compares the installed set with it and fails on a difference, so
 	// a comps change is reviewed (docs/adr/0028).
@@ -166,6 +172,16 @@ type PackageGroupInstall struct {
 	Members         []string           `json:"members"`
 	ExcludePackages []string           `json:"excludePackages,omitempty"`
 	Provenance      []model.Provenance `json:"provenance"`
+}
+
+// SystemGroup is one group the image must carry with a fixed GID before the
+// first package transaction. The renderer creates it with groupadd -g and
+// writes the matching sysusers.d line, so a regenerated /etc/group recreates
+// the same number at boot.
+type SystemGroup struct {
+	Name       string             `json:"name"`
+	GID        int                `json:"gid"`
+	Provenance []model.Provenance `json:"provenance"`
 }
 
 // PackageRemove is one package the platform must not carry. The removal runs

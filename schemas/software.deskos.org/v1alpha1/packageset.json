@@ -25,6 +25,19 @@
           "type": "array",
           "items": { "type": "string", "pattern": "^[A-Za-z0-9@_.:-]+\\.(service|socket|timer|path)$" }
         },
+        "systemGroups": {
+          "description": "Groups the image must carry with these numbers before any package installs; a package whose %post chgrps a setgid binary resolves the name through /etc/group and keeps that number. 1000 is reserved for the first human account.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "gid"],
+            "properties": {
+              "name": { "type": "string", "pattern": "^[a-z_][a-z0-9_-]{0,31}$" },
+              "gid": { "type": "integer", "minimum": 1001, "maximum": 60000 }
+            }
+          }
+        },
         "rpmFiles": {
           "type": "array",
           "items": {
