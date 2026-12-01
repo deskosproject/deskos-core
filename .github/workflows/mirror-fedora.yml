@@ -53,8 +53,12 @@ jobs:
 
       - name: Copy the base, preserving its digest
         env:
-          SOURCE: ${{ inputs.source }}
-          DEST: ${{ inputs.destination }}
+          # A schedule event carries no inputs: the defaults declared under
+          # workflow_dispatch do not apply, so the values are spelled here too.
+          # The weekly run failed on 2026-11-30 with "source must be under
+          # quay.io/fedora/" because SOURCE was empty.
+          SOURCE: ${{ inputs.source || 'quay.io/fedora/fedora-silverblue:45' }}
+          DEST: ${{ inputs.destination || 'quay.io/deskos/fedora-silverblue' }}
           QUAY_ROBOT_USERNAME: ${{ secrets.QUAY_ROBOT_USERNAME }}
           QUAY_ROBOT_TOKEN: ${{ secrets.QUAY_ROBOT_TOKEN }}
         run: |
