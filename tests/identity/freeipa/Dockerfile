@@ -1,7 +1,11 @@
-# CentOS Stream 10, pinned by digest: the tag moves and the registry stops
-# serving an old digest within days (the 2026-10-30 pin was gone on 2026-11-27,
-# "manifest unknown" in run 46026321592). This is the 2026-11-25 build.
-FROM quay.io/centos/centos:stream10@sha256:b042adb7687b322f80765277b552dcdd9c5f98bd3ca64e2f46175d2ae55fc82b
+# CentOS Stream 10 by tag, not by digest. This fixture is a throwaway test
+# server, and the Dockerfile already installs freeipa-server from whatever the
+# tag's repositories serve that day, so a digest never made it reproducible.
+# The digest did break it twice: CentOS prunes old stream10 manifests within
+# days, and the pin from 2026-11-25 was gone by 2026-12-06 ("manifest unknown"
+# in run 47656262583). The shipped image bases keep their digest pins; this one
+# follows the tag on purpose.
+FROM quay.io/centos/centos:stream10
 
 ENV container=podman LANG=C.UTF-8
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
