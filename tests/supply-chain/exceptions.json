@@ -228,114 +228,59 @@
       ]
     },
     {
-      "id": "CVE-2026-99362",
+      "id": "CVE-2026-143150",
       "kind": "accepted-risk-upstream-package",
-      "reason": "Accepted by the owner on 2026-11-24 for the 2026-11-13 CentOS Stream 10 base. kernel 6.12.0-284.el10 is the newest base the stream10 tag serves; the previous pin carried 281 and the bump moved it, but no build with the fix exists yet. The kernel is the distribution's; DeskOS does not patch it. Re-check on the review date below and drop the entry once stream10 carries a fixed kernel.",
+      "reason": "Accepted by the owner on 2026-12-06 for the CentOS Stream 10 base the stream10 tag serves (0df2ed8f; the 2026-12-06 build carries kernel 6.12.0-289.el10). Red Hat rates it Critical: a use-after-free in TCP Fast Open accept processing that a remote unauthenticated attacker can race into memory corruption or a denial of service. There is no fixed release (affected_release is empty; published 2026-12-03), the kernel is the distribution's, and DeskOS neither builds nor patches it. Red Hat's statement records that TCP Fast Open is not active in RHEL unless it is enabled, which bounds the exposure. Re-check on the review date below and drop the entry once stream10 carries a fixed kernel.",
       "matches": [
         {
           "package": "kernel",
           "type": "rpm",
-          "version": "6.12.0-284.el10",
+          "version": "6.12.0-289.el10",
           "path": "/usr/share/rpm/rpmdb.sqlite"
         },
         {
           "package": "kernel-core",
           "type": "rpm",
-          "version": "6.12.0-284.el10",
+          "version": "6.12.0-289.el10",
           "path": "/usr/share/rpm/rpmdb.sqlite"
         },
         {
           "package": "kernel-modules",
           "type": "rpm",
-          "version": "6.12.0-284.el10",
+          "version": "6.12.0-289.el10",
           "path": "/usr/share/rpm/rpmdb.sqlite"
         },
         {
           "package": "kernel-modules-core",
           "type": "rpm",
-          "version": "6.12.0-284.el10",
+          "version": "6.12.0-289.el10",
           "path": "/usr/share/rpm/rpmdb.sqlite"
         },
         {
           "package": "kernel-modules-extra",
           "type": "rpm",
-          "version": "6.12.0-284.el10",
+          "version": "6.12.0-289.el10",
           "path": "/usr/share/rpm/rpmdb.sqlite"
         },
         {
           "package": "kernel-tools",
           "type": "rpm",
-          "version": "6.12.0-284.el10",
+          "version": "6.12.0-289.el10",
           "path": "/usr/share/rpm/rpmdb.sqlite"
         },
         {
           "package": "kernel-tools-libs",
           "type": "rpm",
-          "version": "6.12.0-284.el10",
+          "version": "6.12.0-289.el10",
           "path": "/usr/share/rpm/rpmdb.sqlite"
         },
         {
           "package": "python3-perf",
           "type": "rpm",
-          "version": "6.12.0-284.el10",
+          "version": "6.12.0-289.el10",
           "path": "/usr/share/rpm/rpmdb.sqlite"
         }
       ]
-    },
-  {
-    "id": "CVE-2026-143150",
-    "kind": "accepted-risk-upstream-package",
-    "reason": "Accepted by the owner on 2026-12-06 for the CentOS Stream 10 base the stream10 tag serves (0df2ed8f, already the newest published digest). Red Hat rates it Critical: a use-after-free in TCP Fast Open accept processing that a remote unauthenticated attacker can race into memory corruption or a denial of service. There is no fixed release (affected_release is empty; published 2026-12-03), the kernel is the distribution's, and DeskOS neither builds nor patches it. Red Hat's statement records that TCP Fast Open is not active in RHEL unless it is enabled, which bounds the exposure. Re-check on the review date below and drop the entry once stream10 carries a fixed kernel.",
-    "matches": [
-      {
-        "package": "kernel",
-        "type": "rpm",
-        "version": "6.12.0-284.el10",
-        "path": "/usr/share/rpm/rpmdb.sqlite"
-      },
-      {
-        "package": "kernel-core",
-        "type": "rpm",
-        "version": "6.12.0-284.el10",
-        "path": "/usr/share/rpm/rpmdb.sqlite"
-      },
-      {
-        "package": "kernel-modules",
-        "type": "rpm",
-        "version": "6.12.0-284.el10",
-        "path": "/usr/share/rpm/rpmdb.sqlite"
-      },
-      {
-        "package": "kernel-modules-core",
-        "type": "rpm",
-        "version": "6.12.0-284.el10",
-        "path": "/usr/share/rpm/rpmdb.sqlite"
-      },
-      {
-        "package": "kernel-modules-extra",
-        "type": "rpm",
-        "version": "6.12.0-284.el10",
-        "path": "/usr/share/rpm/rpmdb.sqlite"
-      },
-      {
-        "package": "kernel-tools",
-        "type": "rpm",
-        "version": "6.12.0-284.el10",
-        "path": "/usr/share/rpm/rpmdb.sqlite"
-      },
-      {
-        "package": "kernel-tools-libs",
-        "type": "rpm",
-        "version": "6.12.0-284.el10",
-        "path": "/usr/share/rpm/rpmdb.sqlite"
-      },
-      {
-        "package": "python3-perf",
-        "type": "rpm",
-        "version": "6.12.0-284.el10",
-        "path": "/usr/share/rpm/rpmdb.sqlite"
-      }
-    ]
-  }
+    }
   ]
 }
