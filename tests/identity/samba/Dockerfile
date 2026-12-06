@@ -7,11 +7,13 @@
 # difference to explain; it is still Samba, not the Windows Server Red Hat
 # supports as a trust partner.
 #
-# The base is pinned by digest, and the Samba packages come from the
-# distribution at build time, so their exact version moves with Fedora's
-# repositories; the job records `samba --version` in the evidence, and this
-# image is built in the run, never published.
-FROM registry.fedoraproject.org/fedora:45@sha256:b68e9c913030593d87875f7b6441b3d8a909aa434579a10dc7dea255a8d7d894
+# The base is a tag, for the same reason as the FreeIPA fixture: this is a
+# throwaway test image whose packages already come from the distribution at
+# build time, so a digest pin bought no reproducibility and added a failure
+# mode when the registry pruned it (the FreeIPA pin broke twice that way). The
+# job records `samba --version` in the evidence, and this image is built in the
+# run, never published.
+FROM registry.fedoraproject.org/fedora:45
 
 RUN dnf install -y --setopt=install_weak_deps=False \
       samba samba-dc samba-client samba-common-tools \
