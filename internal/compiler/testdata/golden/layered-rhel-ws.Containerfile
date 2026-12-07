@@ -7,7 +7,7 @@
 # Building requires an entitled build host; credentials are supplied by
 # the build environment and are never part of this build context.
 
-FROM registry.redhat.io/rhel10/rhel-bootc:10.3@sha256:47408136693bfe3aa58dad2a1f971c024fefd0802edf467a8de14de8e20bb910
+FROM registry.redhat.io/rhel10/rhel-bootc:10.3@sha256:14dcf7c8d0ed5f7d37128b4d457dd09e9f2f934bfb3cf4d07b77efb71b1aa0b8
 
 # Package groups
 RUN --mount=type=tmpfs,target=/var/lib/rhsm \
