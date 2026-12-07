@@ -1820,9 +1820,9 @@
     "binaries": [
       {
         "artifact": "deskos",
-        "version": "0.26.0",
-        "url": "https://github.com/deskosproject/deskos-core/releases/download/v0.26.0/deskos-v0.26.0-linux-amd64",
-        "sha256": "723fc0e1aede805010f7fdf7b60213c662945f5aca3f6718c7ce73bfe0274b5c",
+        "version": "0.27.0",
+        "url": "https://github.com/deskosproject/deskos-core/releases/download/v0.27.0/deskos-v0.27.0-linux-amd64",
+        "sha256": "c6f82f6eeca4bc9898952d33f862755cd739eb3df6a31870af0c7222cd3de95c",
         "archive": "none",
         "destination": "/usr/bin/deskos",
         "mode": "0755",
@@ -2496,9 +2496,9 @@
       },
       {
         "uuid": "dash-to-dock@micxgx.gmail.com",
-        "version": "110",
-        "url": "https://github.com/micheleg/dash-to-dock/releases/download/extensions.gnome.org-v110/dash-to-dock%40micxgx.gmail.com.zip",
-        "sha256": "3e60680fe7217b905aac4f10deb042e39fcf49168c9b8fdcc5a711bdd49bd3d2",
+        "version": "111",
+        "url": "https://github.com/micheleg/dash-to-dock/releases/download/extensions.gnome.org-v111/dash-to-dock%40micxgx.gmail.com.zip",
+        "sha256": "b6812069989e6d29c059707ad8d82a163eb44f7127899ec7f0920ee75207fb99",
         "provenance": [
           {
             "resource": "Platform/centos-stream-10",
