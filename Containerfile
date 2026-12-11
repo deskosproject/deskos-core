@@ -26,7 +26,7 @@
 
 # Pinned by the tag's index digest so the toolchain is the one that was tested;
 # bump the tag and the digest together.
-FROM docker.io/library/golang:1.27.4@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS build
+FROM docker.io/library/golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS build
 
 ARG VERSION=dev
 ARG COMMIT=unknown
