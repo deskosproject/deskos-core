@@ -30,8 +30,8 @@ no Flatpak, no Plymouth, no `fedora-logos` and no `gtk-update-icon-cache`. A Des
 workstation on it would be a desktop DeskOS invented.
 
 Silverblue carries all of them as distribution packages: `gnome-shell` 51.1,
-`gdm` 51.0, `nautilus` 51.1, `gnome-software` 51.0 and `firefox` 159.0 (measured
-2026-11-01), 1509 packages in total.
+`gdm` 51.0, `nautilus` 51.1, `gnome-software` 51.0 and `firefox` 159.0 (measured on the
+45.20261101.0 build, 2026-11-01), 1509 packages in total.
 
 ## Repositories
 

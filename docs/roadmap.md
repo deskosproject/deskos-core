@@ -5,8 +5,8 @@ configuration management is outside every milestone.
 
 | Today | State |
 |---|---|
-| Compiler | `v0.26.0` (2026-11-10): the firmware prerequisite check, the post-deployment power loss in the lifecycle run, and the registry/evidence credential split |
-| Bases | CentOS Stream 10 `f09b8e56` (2026-11-06, kernel `6.12.0-281`), AlmaLinux 10 `5ef1b06e`, Fedora 45 `45.20261103.0`, RHEL 10 `80485ddb` (2026-11-05, kernel `211.74.1`, the CVE-2026-98432 fix) |
+| Compiler | `v0.27.0` (2026-11-30): `PackageSet.systemGroups`, the group/GID ordering fix |
+| Bases | CentOS Stream 10 `0df2ed8f`, AlmaLinux 10 `4dc39c96` (10.3.20261212.0), Fedora 45 `45.20261207.0` (`6fed6c8b`), RHEL 10 `48666c59` (2026-12-10, kernel `264.24.1.el10_3`) |
 | Open | Satellite content source (#466), GNOME coverage (#448, #446), firefox CVE-2026-115905 (#420), and the registry prune tracked in the organization repository |
 
 ## Milestone 0: resource model (done)
