@@ -50,10 +50,10 @@ spec:
   # directories, and so does every other DeskOS platform; the build takes them back
   # before the first package transaction. Measured 2026-11-01 on this pin.
   imageOwnedDirs: [/opt, /usr/local]
-  # The set the group below resolves to on this base digest: 1509 packages in
-  # Silverblue, 1857 after workstation-product-environment. Measured 2026-11-24
-  # with `dnf group install` on the mirrored digest, and verified by the build's
-  # own diff, so a comps change is a review rather than a surprise (docs/adr/0028).
+  # The set the group below resolves to: 1509 packages in Silverblue, 1857
+  # after workstation-product-environment, measured 2026-11-24. The same names
+  # resolve on the 45.20261207.0 pin: the 2026-12-12 build's own diff passed, so
+  # a comps change stays a review rather than a surprise (docs/adr/0028).
   packageManifest: manifests/fedora-45.txt
   packageGroups:
     - name: workstation
