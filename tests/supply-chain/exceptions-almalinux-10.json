@@ -65,6 +65,30 @@
           "type": "go-module",
           "version": "go1.26.2",
           "path": "/usr/bin/toolbox"
+        },
+        {
+          "package": "golang.org/x/net",
+          "type": "go-module",
+          "version": "v0.59.0",
+          "path": "/sysroot/ostree/repo/objects/6f/8161cab3f07327ff9e998947f1c396b257b5018f5b08d8df2ea487b7879a5d.file"
+        },
+        {
+          "package": "golang.org/x/net",
+          "type": "go-module",
+          "version": "v0.59.0",
+          "path": "/usr/bin/podman"
+        },
+        {
+          "package": "stdlib",
+          "type": "go-module",
+          "version": "go1.26.1",
+          "path": "/sysroot/ostree/repo/objects/8e/979034677a53f9cbea3ae90df99e933f05f648c0da422634c489bb7d9ee89a.file"
+        },
+        {
+          "package": "stdlib",
+          "type": "go-module",
+          "version": "go1.26.1",
+          "path": "/usr/bin/toolbox"
         }
       ]
     },
@@ -145,6 +169,19 @@
           "package": "firefox",
           "type": "rpm",
           "version": "153.6.0-1.el10_2",
+          "path": "/usr/share/rpm/rpmdb.sqlite"
+        }
+      ]
+    },
+    {
+      "id": "CVE-2026-144304",
+      "kind": "accepted-risk-upstream-package",
+      "reason": "Accepted by the owner on 2026-12-12 for the AlmaLinux 10 base 10.3.20261212.0. Red Hat rates it Critical: the certifi CA bundle vendored by python3-pip-wheel still trusts eMudhra intermediates, the same distrust class already accepted for ca-certificates in CVE-2026-114406. AlmaLinux serves python3-pip-wheel 23.3.2-11.el10_2 as the newest build; DeskOS neither builds nor patches pip. Re-check on the review date and drop the entry when a rebuilt wheel lands.",
+      "matches": [
+        {
+          "package": "python3-pip-wheel",
+          "type": "rpm",
+          "version": "23.3.2-11.el10_2",
           "path": "/usr/share/rpm/rpmdb.sqlite"
         }
       ]
