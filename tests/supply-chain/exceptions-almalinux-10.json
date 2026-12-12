@@ -3,7 +3,7 @@
   "review": "2026-12-31",
   "base": {
     "image": "quay.io/almalinuxorg/almalinux-bootc:10",
-    "digest": "4dc39c960011c1c0164d6c5fe018c2f2617004d5ac48527cb13894f8c6b76180"
+    "digest": "sha256:4dc39c960011c1c0164d6c5fe018c2f2617004d5ac48527cb13894f8c6b76180"
   },
   "exceptions": [
     {

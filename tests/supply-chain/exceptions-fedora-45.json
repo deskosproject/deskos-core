@@ -3,7 +3,7 @@
   "review": "2026-12-31",
   "base": {
     "image": "quay.io/deskos/fedora-silverblue:45",
-    "digest": "6fed6c8b390fa1ea524994466d1f95d49b7cf2a42537013ad263a6d323c537e0"
+    "digest": "sha256:6fed6c8b390fa1ea524994466d1f95d49b7cf2a42537013ad263a6d323c537e0"
   },
   "exceptions": [
     {
