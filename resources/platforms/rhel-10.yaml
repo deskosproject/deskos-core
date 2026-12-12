@@ -10,11 +10,10 @@ spec:
   packageManager: rpm
   bootc:
     image: registry.redhat.io/rhel10/rhel-bootc:10.3
-    # x86_64 manifest, created 2026-12-03. The previous pin (2026-11-05)
-    # carried kernel 6.12.0-264.14.1.el10_3, bootc 1.17.1 and systemd 257-33.
-    # This rebuild is the first base published after CVE-2026-143150; the scan
-    # of the build is what proves which kernel it carries, not this comment.
-    digest: sha256:14dcf7c8d0ed5f7d37128b4d457dd09e9f2f934bfb3cf4d07b77efb71b1aa0b8
+    # x86_64 manifest, created 2026-12-10. The previous pin (2026-12-03)
+    # carried kernel 6.12.0-264.22.1.el10_3. The scan of the build is what
+    # proves which kernel this one carries, not this comment.
+    digest: sha256:48666c59562e1725f3962daf3df9737a5f179e62132cce2543da8e91056e79bf
   distribution:
     # rhel-bootc and images derived from it are covered by the RHEL EULA and
     # must not be publicly redistributed.

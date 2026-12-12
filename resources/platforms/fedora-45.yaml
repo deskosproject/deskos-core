@@ -29,18 +29,17 @@ spec:
   architectures: [x86_64]
   packageManager: rpm
   bootc:
-    # DeskOS's own mirror of the vendor image, copied on 2026-12-01 by
+    # DeskOS's own mirror of the vendor image, copied on 2026-12-07 by
     # .github/workflows/mirror-fedora.yml with --all --preserve-digests, so this
     # is the vendor's index digest and every manifest in it. Fedora only
     # publishes moving tags and drops an old digest within days; the mirror is
     # the same bytes at a location the vendor does not rotate away. Refresh it
     # with a workflow dispatch, then bump this pin in a pull request.
     image: quay.io/deskos/fedora-silverblue:45
-    # Vendor build 45.20261201.0. The previous pin (45.20261124.0) carried
-    # fwupd-efi 1.9-4, which removes the .pkgnote PE section that made 1.9-3
-    # capsules unusable (docs/operations.md, Fedora bug 2566576), and kernel
-    # 7.3.4.
-    digest: sha256:2aba9e4ed881cb73ecfdd946350f54311f2c887ad0c9b224ca2b7334fd4d22df
+    # Vendor build 45.20261207.0. The 2026-11-24 build carried fwupd-efi 1.9-4,
+    # which removes the .pkgnote PE section that made 1.9-3 capsules unusable
+    # (docs/operations.md, Fedora bug 2566576).
+    digest: sha256:6fed6c8b390fa1ea524994466d1f95d49b7cf2a42537013ad263a6d323c537e0
   distribution:
     # Fedora's archive is freely redistributable and needs no subscription.
     redistributable: true
