@@ -329,6 +329,19 @@
           "path": "/usr/share/rpm/rpmdb.sqlite"
         }
       ]
+    },
+    {
+      "id": "CVE-2026-144304",
+      "kind": "accepted-risk-upstream-package",
+      "reason": "Accepted by the owner on 2026-12-12 for the CentOS Stream 10 base the stream10 tag serves. Red Hat rates it Critical: the certifi CA bundle vendored by python3-pip-wheel still trusts eMudhra intermediates, the same distrust class already accepted in CVE-2026-114406 for ca-certificates. stream10 serves python3-pip-wheel 23.3.2-11.el10 as the newest build; DeskOS neither builds nor patches pip, so the fix is the distribution's rebuild. Re-check on the review date and drop the entry when a rebuilt wheel lands.",
+      "matches": [
+        {
+          "package": "python3-pip-wheel",
+          "type": "rpm",
+          "version": "23.3.2-11.el10",
+          "path": "/usr/share/rpm/rpmdb.sqlite"
+        }
+      ]
     }
   ]
 }

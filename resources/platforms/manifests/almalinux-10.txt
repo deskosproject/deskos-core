@@ -281,7 +281,6 @@ firefox
 firewalld
 firewalld-filesystem
 flac-libs
-flashrom
 flatpak
 flatpak-libs
 flatpak-selinux
@@ -304,7 +303,6 @@ fuse3
 fuse3-libs
 fwupd
 fwupd-efi
-fwupd-plugin-flashrom
 gawk
 gawk-all-langpacks
 gcr
@@ -1145,6 +1143,7 @@ rpm-ostree
 rpm-ostree-libs
 rpm-plugin-audit
 rpm-plugin-selinux
+rpm-plugin-syslog
 rpm-plugin-systemd-inhibit
 rpm-sequoia
 rpm-sign-libs
@@ -1157,7 +1156,8 @@ rsyslog-relp
 rtkit
 samba-client-libs
 samba-common
-samba-common-libs
+samba-core-libs
+samba-ndr-libs
 sane-airscan
 sane-backends
 sane-backends-drivers-cameras
@@ -1209,7 +1209,6 @@ startup-notification
 stix-fonts
 strace
 sudo
-sudo-python-plugin
 switcheroo-control
 symlinks
 system-config-printer-libs
