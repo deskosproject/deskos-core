@@ -67,14 +67,14 @@ RUN --mount=type=tmpfs,target=/var/lib/rhsm \
     && dnf clean all \
     && rm -f /etc/yum.repos.d/redhat.repo
 
-# Binary artifact deskos 0.26.0 (sha256-verified)
+# Binary artifact deskos 0.27.0 (sha256-verified)
 RUN set -eu; \
     tmp="$(mktemp -d)"; \
     curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
         --retry 3 --retry-delay 2 --retry-connrefused --retry-max-time 90 \
         --connect-timeout 30 --speed-limit 1000 --speed-time 60 \
-        -o "$tmp/download" 'https://github.com/deskosproject/deskos-core/releases/download/v0.26.0/deskos-v0.26.0-linux-amd64'; \
-    echo '723fc0e1aede805010f7fdf7b60213c662945f5aca3f6718c7ce73bfe0274b5c  '"$tmp/download" | sha256sum --check --strict --quiet -; \
+        -o "$tmp/download" 'https://github.com/deskosproject/deskos-core/releases/download/v0.27.0/deskos-v0.27.0-linux-amd64'; \
+    echo 'c6f82f6eeca4bc9898952d33f862755cd739eb3df6a31870af0c7222cd3de95c  '"$tmp/download" | sha256sum --check --strict --quiet -; \
     mkdir -p "$(readlink -m "$(dirname '/usr/bin/deskos')")"; \
     install -D -m 0755 "$tmp/download" '/usr/bin/deskos'; \
     rm -rf "$tmp"

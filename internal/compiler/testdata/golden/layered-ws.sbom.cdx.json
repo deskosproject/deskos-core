@@ -44,11 +44,11 @@
     {
       "type": "application",
       "name": "deskos",
-      "version": "0.26.0",
+      "version": "0.27.0",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "723fc0e1aede805010f7fdf7b60213c662945f5aca3f6718c7ce73bfe0274b5c"
+          "content": "c6f82f6eeca4bc9898952d33f862755cd739eb3df6a31870af0c7222cd3de95c"
         }
       ],
       "properties": [
