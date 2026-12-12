@@ -1357,7 +1357,11 @@ if locked:
     # The session cannot write the serial console, so a root unit watches this
     # trigger and prints the marker the host reads.
     open("/var/tmp/deskos-qa/locked", "w").close()
-    deadline = time.time() + 30
+    # The deadline covers the whole round trip: the marker, the host typing the
+    # password through VNC, PAM and the unlock animation. 30s was enough on an
+    # idle host and too tight on a loaded nested guest (lock_ok=no with the
+    # lock in place); 90s still fails a real unlock regression.
+    deadline = time.time() + 90
     while time.time() < deadline:
         if "false" in call("GetActive"):
             print("e2e_lock_ok=yes", flush=True)
