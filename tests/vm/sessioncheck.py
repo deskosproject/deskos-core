@@ -1350,7 +1350,10 @@ def call(method):
 
 
 call("Lock")
-time.sleep(2)
+# The lock animation has to finish before the host types through VNC; a
+# password sent during it is lost while the screen keeps moving. 2 s was
+# enough on the older RHEL base and not on 10.3 with gdm 47.0-38.
+time.sleep(8)
 locked = "true" in call("GetActive")
 print("e2e_lock_locked=" + ("yes" if locked else "no"), flush=True)
 if locked:
