@@ -155,14 +155,14 @@ RUN set -eu; \
     install -D -m 0644 "$tmp/download" '/usr/local/share/fonts/AdwaitaSans-Italic.ttf'; \
     rm -rf "$tmp"
 
-# Binary artifact deskos 0.26.0 (sha256-verified)
+# Binary artifact deskos 0.27.0 (sha256-verified)
 RUN set -eu; \
     tmp="$(mktemp -d)"; \
     curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
         --retry 3 --retry-delay 2 --retry-connrefused --retry-max-time 90 \
         --connect-timeout 30 --speed-limit 1000 --speed-time 60 \
-        -o "$tmp/download" 'https://github.com/deskosproject/deskos-core/releases/download/v0.26.0/deskos-v0.26.0-linux-amd64'; \
-    echo '723fc0e1aede805010f7fdf7b60213c662945f5aca3f6718c7ce73bfe0274b5c  '"$tmp/download" | sha256sum --check --strict --quiet -; \
+        -o "$tmp/download" 'https://github.com/deskosproject/deskos-core/releases/download/v0.27.0/deskos-v0.27.0-linux-amd64'; \
+    echo 'c6f82f6eeca4bc9898952d33f862755cd739eb3df6a31870af0c7222cd3de95c  '"$tmp/download" | sha256sum --check --strict --quiet -; \
     mkdir -p "$(readlink -m "$(dirname '/usr/bin/deskos')")"; \
     install -D -m 0755 "$tmp/download" '/usr/bin/deskos'; \
     rm -rf "$tmp"
@@ -259,7 +259,7 @@ RUN set -eu; \
     if compgen -G "$dest/schemas/*.gschema.xml" > /dev/null; then glib-compile-schemas "$dest/schemas"; fi; \
     rm -rf "$tmp"
 
-# GNOME extension dash-to-dock@micxgx.gmail.com 110 (sha256-verified, docs/adr/0021)
+# GNOME extension dash-to-dock@micxgx.gmail.com 111 (sha256-verified, docs/adr/0021)
 RUN set -eu; \
     command -v gnome-shell > /dev/null || { echo 'no gnome-shell in the image: the extension cannot be installed' >&2; exit 1; }; \
     major="$(gnome-shell --version | awk '{print $3}' | cut -d. -f1)"; \
@@ -267,8 +267,8 @@ RUN set -eu; \
     curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
         --retry 3 --retry-delay 2 --retry-connrefused --retry-max-time 90 \
         --connect-timeout 30 --speed-limit 1000 --speed-time 60 \
-        -o "$tmp/extension.zip" 'https://github.com/micheleg/dash-to-dock/releases/download/extensions.gnome.org-v110/dash-to-dock%40micxgx.gmail.com.zip'; \
-    echo '3e60680fe7217b905aac4f10deb042e39fcf49168c9b8fdcc5a711bdd49bd3d2  '"$tmp/extension.zip" | sha256sum --check --strict --quiet -; \
+        -o "$tmp/extension.zip" 'https://github.com/micheleg/dash-to-dock/releases/download/extensions.gnome.org-v111/dash-to-dock%40micxgx.gmail.com.zip'; \
+    echo 'b6812069989e6d29c059707ad8d82a163eb44f7127899ec7f0920ee75207fb99  '"$tmp/extension.zip" | sha256sum --check --strict --quiet -; \
     dest='/usr/share/gnome-shell/extensions/dash-to-dock@micxgx.gmail.com'; \
     [ ! -e "$dest" ] && [ ! -L "$dest" ] || { echo "$dest already exists in the image" >&2; exit 1; }; \
     python3 -c 'import json,os,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); out=sys.argv[2]; uuid=sys.argv[3]; major=sys.argv[4]; infos=z.infolist(); len(infos)<=2000 or sys.exit("extension archive has too many entries"); keys=[os.path.normpath(i.filename) for i in infos]; len(set(keys))==len(keys) or sys.exit("extension archive repeats a path"); all(not k.startswith("/") and k!=".." and not k.startswith("../") for k in keys) or sys.exit("unsafe path in extension archive"); all(((i.external_attr>>16)&0o170000) in (0,0o040000,0o100000) for i in infos) or sys.exit("non-regular entry in extension archive"); all(i.file_size<=20*1024*1024 for i in infos) or sys.exit("member too large in extension archive"); sum(i.file_size for i in infos)<=50*1024*1024 or sys.exit("extension archive is too large"); meta=json.loads(z.read("metadata.json")); meta.get("uuid")==uuid or sys.exit("extension archive uuid does not match "+uuid); major in (meta.get("shell-version") or []) or sys.exit("extension does not support GNOME Shell "+major+": it declares "+str(meta.get("shell-version"))); z.extractall(out)' "$tmp/extension.zip" "$tmp/extract" 'dash-to-dock@micxgx.gmail.com' "$major"; \
