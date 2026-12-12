@@ -760,9 +760,9 @@ sleep 3
 echo "screen_locked=$(gdbus call --session --dest org.gnome.ScreenSaver \
   --object-path /org/gnome/ScreenSaver \
   --method org.gnome.ScreenSaver.GetActive 2>/dev/null | tr -d '(), ' | tr 'A-Z' 'a-z')"
-# Wait for the preinstall unit to settle: it retries every minute, and a unit
+# Wait for the preinstall unit to settle: it retries each minute, and a unit
 # still retrying is a read that did not happen, not a missing app.
-for i in $(seq 1 90); do
+for i in $(seq 1 450); do
   case "$(systemctl is-active deskos-flatpak-preinstall.service 2>/dev/null)" in
     active|activating) sleep 2 ;;
     *) break ;;
