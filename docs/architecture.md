@@ -210,10 +210,10 @@ moves.
 
 | Platform | Last known | Where |
 |---|---|---|
-| CentOS Stream 10 | built, booted and session-checked on the 2026-11-03 base (run `41766072582`) | `image-bootcheck.yml`, `tests/vm` |
-| AlmaLinux 10 | published by the weekly build; boot and session checks run in the publish leg | `image-publish.yml` |
-| Fedora 45 | same run, on `45.20261103.0`; installer ISO built, signed and published from that image (run `44449040926`), and the test-only ISO installed unattended (run `44525734237`) | `image-bootcheck.yml`, `installer-build.yml`, `installer-test.yml` |
-| RHEL 10 | composition, boot, first boot and session checks pass on 10.3 (2026-11-14, a downstream organization's factory build) | [platforms](platforms.md), [ADR 0014](adr/0014-platform-base-ownership.md) |
+| CentOS Stream 10 | built, booted, session-checked, published and installer built on the 2026-12-12 run over `0df2ed8f` (run `48984016746`) | `image-publish.yml`, `tests/vm` |
+| AlmaLinux 10 | published by the 2026-12-12 run over `4dc39c96` (run `48986187877`), boot and session checks in the publish leg | `image-publish.yml` |
+| Fedora 45 | built, booted, session-checked, published and installer built on the 2026-12-12 run over `45.20261207.0` (`6fed6c8b`, run `48994770388`); the test-only ISO install is the 2026-11 record (run `44525734237`) | `image-publish.yml`, `installer-build.yml`, `installer-test.yml` |
+| RHEL 10 | composition, boot, first boot and session checks pass on the 2026-12-10 base `48666c59` (2026-12-12, a downstream organization's factory run `48999434906`) | [platforms](platforms.md), [ADR 0014](adr/0014-platform-base-ownership.md) |
 
 Update and rollback are not inferred from unit tests. `lifecycle-test.yml`
 installs a CentOS Stream 10 disk, moves A to B and back, injects a power loss in
