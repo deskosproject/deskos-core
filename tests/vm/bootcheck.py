@@ -365,6 +365,13 @@ def vnc_type(path, text, select_first=False, click=None, wake_click=False, timeo
                     attempts += 1
                     retried += 1
                     landed = changed(base, settle)
+            if len(parts) == 1:
+                # The lock screen can swallow the first Return while the
+                # curtain animates: the password is typed, the guest stays
+                # locked and the probe times out. A second Return is harmless
+                # once the session is unlocked (an idle desktop ignores it).
+                time.sleep(5.0)
+                press_return()
             if i + 1 < len(parts):
                 # The password page follows the directory lookup, not the Return,
                 # and the lookup takes 50 to 90 seconds with a disposable realm.
