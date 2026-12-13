@@ -1403,6 +1403,10 @@ def lock_signal():
     waits for the probe's trigger, then prints the marker the host watches for.
     """
     return f"""#!/bin/bash
+# The offline check boots the disk the online run locked: its trigger is still
+# in /var/tmp, and this unit would announce a lock at boot, making the host
+# type into the greeter and the autologin never report. Start from nothing.
+rm -f {LOCK_TRIGGER_PATH}
 for i in $(seq 1 900); do
   test -e {LOCK_TRIGGER_PATH} && break
   sleep 1
