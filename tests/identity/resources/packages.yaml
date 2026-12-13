@@ -28,4 +28,3 @@ spec:
     # and semanage come from these tools.
     - oddjob-mkhomedir
     - libselinux-utils
-    - policycoreutils-python-utils

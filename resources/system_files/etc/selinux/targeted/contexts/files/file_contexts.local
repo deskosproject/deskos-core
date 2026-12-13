@@ -1,0 +1,8 @@
+# Directory users (SSSD, AD, a trust) have no /etc/passwd entry, so
+# genhomedircon generates no rule for their home. oddjob's mkhomedir asks
+# matchpathcon before it creates the directory; with no rule the new directory
+# gets default_t, which the confined oddjob_mkhomedir_t cannot create. Local
+# homes get user_home_dir_t and user_home_t; give directory homes the same
+# labels. /var/home is the same tree through the /home symlink.
+/home/[^/]+ system_u:object_r:user_home_dir_t:s0
+/home/[^/]+(/.*)? system_u:object_r:user_home_t:s0
