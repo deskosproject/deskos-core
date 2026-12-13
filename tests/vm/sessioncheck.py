@@ -481,8 +481,9 @@ chmod 0644 /var/lib/deskos-qa/join.status
 
 JOIN_AD = """#!/bin/bash
 set -u
-# A real AD join: discovery through DNS, realmd with Samba's client, sssd-ad. The POSIX
-# attributes live in the directory, so the Unix identity comes from the realm.
+# A real AD join: discovery through DNS, realmd with Samba's client, sssd-ad.
+# AD has no POSIX attributes: sssd maps the SID to a uid, gid and home, and the
+# session check reads whichever identity it resolved.
 #
 # realmd refuses a machine whose name is not a resolvable FQDN.
 ad_host="${JOIN_HOSTNAME:-deskos-qa.$REALM_DOMAIN}"
