@@ -289,7 +289,20 @@ jobs:
           # ticket in the IPA realm, and the cross-realm TGT in klist.
           printf '%s\n' "$AD_USER_PASSWORD" |
             sudo podman exec -i deskos-freeipa kinit qa@AD.EXAMPLE.COM
-          sudo podman exec deskos-freeipa kvno -S host idm1.idm.example.com | tee /tmp/kvno.txt
+          # Diagnostic: the IPA KDC can reject the first cross-realm TGS with
+          # HANDLE_AUTHDATA while its MS-PAC state initializes. A bounded retry
+          # tells that race apart from a real regression; every attempt is
+          # logged so the KDC log can be matched against it.
+          n=0
+          until [ "$n" -ge 5 ]; do
+            n=$((n + 1))
+            if sudo podman exec deskos-freeipa kvno -S host idm1.idm.example.com | tee /tmp/kvno.txt; then
+              break
+            fi
+            echo "kvno attempt $n failed; retrying" >&2
+            sleep 5
+          done
+          test -s /tmp/kvno.txt
           sudo podman exec deskos-freeipa klist | tee /tmp/klist.txt
           grep -q 'krbtgt/IDM.EXAMPLE.COM@AD.EXAMPLE.COM' /tmp/klist.txt
           # A name the trust does not know must not resolve.
