@@ -91,7 +91,7 @@ results and the journal to the serial port:
 - the typed password reaches PAM: this is the **auth** phase, not only the
   session phase;
 - `join_ok=yes`, `join_sssd=active`, and the user appears in `getent passwd`;
-- `session_user` **is the directory user**, for AD `qa@ad.example.com`;
+- `session_user` **is the directory user**, for AD `aduser@ad.example.com`;
 - the home did not exist before the login (`join_home_before=missing`) and is
   owned by the uid the directory resolved afterwards, through `oddjob-mkhomedir`;
 - `oddjobd` is active.
@@ -140,10 +140,10 @@ runner's resolver for the zone.
   two jobs. The first provisions the DC (Samba on Fedora 45) and the IPA server
   (CentOS Stream 10) on one network, with DNS in both directions and the trust,
   and fails if the user resolves before it; it also asserts the guide's own
-  check, `kinit qa@ad.example.com` then `kvno -S host
+  check, `kinit aduser@ad.example.com` then `kvno -S host
   idm1.idm.example.com`, so the cross-realm ticket is a record and not a
   guess. The second repeats the fixture, boots the identity client, joins it to
-  FreeIPA and logs in at GDM as `qa@ad.example.com`, the account that lives in
+  FreeIPA and logs in at GDM as `aduser@ad.example.com`, the account that lives in
   AD, through the trust.
 - **Not a real user's password.** The fixture generates one per run, and the
   disposable DC turns off its complexity rule so the keyboard path stays

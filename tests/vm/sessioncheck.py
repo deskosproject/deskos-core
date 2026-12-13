@@ -473,6 +473,8 @@ sssctl debug-level 9 >/dev/null 2>&1 || true
     echo "join_home_before=missing"
   fi
   echo "home_root_label=$(ls -Zd /var/home 2>/dev/null | awk '{print $1}')"
+  echo "home_link=$(readlink -f /home 2>/dev/null)"
+  echo "home_label=$(ls -Zd /home 2>/dev/null | awk '{print $1}')"
 } > /var/lib/deskos-qa/join.status
 chmod 0644 /var/lib/deskos-qa/join.status
 """
@@ -891,6 +893,9 @@ echo "session_user=$(id -un)"
 echo "session_uid=$(id -u)"
 echo "session_home=$(getent passwd "$(id -un)" | cut -d: -f6)"
 echo "home_owner=$(stat -c %u:%g "$HOME" 2>/dev/null || echo missing)"
+echo "home_parent_label=$(ls -Zd "$(dirname "$HOME")" 2>/dev/null | awk '{{print $1}}')"
+echo "home_link_session=$(readlink -f /home 2>/dev/null)"
+echo "authselect=$(authselect current 2>/dev/null | tr '\n' '|' | cut -c1-200)"
 echo "oddjobd=$(systemctl is-active oddjobd 2>/dev/null || true)"
 {join_status}echo "gnome_shell=$(gnome-shell --version)"
 echo "disable_user_extensions=$(gsettings get org.gnome.shell disable-user-extensions)"
@@ -2285,7 +2290,9 @@ def evaluate(values, plan, journal="", skel_rels=(), offline=False, join_user=No
         check("the login created the home for that user",
               values.get("join_home_before") == "missing" and uid is not None and owner == uid,
               f"join_home_before={values.get('join_home_before')} "
-              f"home_owner={values.get('home_owner')} uid={uid}")
+              f"home_owner={values.get('home_owner')} uid={uid} "
+              f"home_parent={values.get('home_parent_label') or 'unread'} "
+              f"home_link={values.get('home_link_session') or 'unread'}")
         # Name the labeling failure instead of leaving it as "no home": a
         # directory created before the policy loads stays default_t, and a
         # confined oddjob_mkhomedir_t cannot create inside it (issue #409).

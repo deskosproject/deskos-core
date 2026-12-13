@@ -2,10 +2,11 @@
 # Provision a throwaway AD domain on first start, then run Samba in the
 # foreground as PID 1.
 #
-# --use-rfc2307 is what makes this usable by Linux clients: it tells Samba to
-# store uidNumber, gidNumber, loginShell and homeDirectory in the directory, and
-# sssd maps the Unix identity from them. Without it the join succeeds and no
-# user can log in.
+# AD has no POSIX attributes. The clients map the AD SID to a uid, gid and home
+# themselves: sssd-ad computes them from the SID without an id-mapping range,
+# and FreeIPA uses the trust's ID range. The fixture provisions a plain AD
+# domain and creates plain Windows accounts; the checks read whichever identity
+# the client resolved.
 set -euo pipefail
 
 realm=${AD_REALM:-AD.EXAMPLE.COM}
@@ -23,7 +24,6 @@ if [ ! -f /var/lib/samba/private/krb5.conf ]; then
     --adminpass="$ADMIN_PASSWORD" \
     --server-role=dc \
     --dns-backend=SAMBA_INTERNAL \
-    --use-rfc2307 \
     --option="dns forwarder = 1.1.1.1"
   cp /var/lib/samba/private/krb5.conf /etc/krb5.conf
 fi

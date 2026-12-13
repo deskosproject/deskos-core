@@ -4,7 +4,7 @@
 #   FREEIPA_IMAGE=localhost/deskos-freeipa:ci \
 #   FREEIPA_PASSWORD=… sudo -E tests/identity/freeipa.sh start
 #   sudo tests/identity/freeipa.sh status
-#   FREEIPA_USER=qa FREEIPA_USER_PASSWORD=… sudo -E tests/identity/freeipa.sh user
+#   FREEIPA_USER=ipauser FREEIPA_USER_PASSWORD=… sudo -E tests/identity/freeipa.sh user
 #   sudo tests/identity/freeipa.sh stop     # keep the data volume
 #   sudo tests/identity/freeipa.sh purge    # remove container and volume
 set -euo pipefail

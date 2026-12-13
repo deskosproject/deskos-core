@@ -39,7 +39,7 @@ export IPA_SERVER_DOMAIN=idm.example.com
 export IPA_SERVER_REALM=IDM.EXAMPLE.COM
 sudo -E tests/identity/freeipa.sh start
 
-export FREEIPA_USER=qa
+export FREEIPA_USER=ipauser
 export FREEIPA_USER_PASSWORD='a throwaway user password'
 sudo -E tests/identity/freeipa.sh user
 ```
@@ -64,8 +64,8 @@ skips the name checks.
 
 ```bash
 id
-getent passwd qa
-sssctl user-checks qa
+getent passwd ipauser
+sssctl user-checks ipauser
 systemctl status sssd oddjobd
 journalctl -b -u sssd --no-pager
 ```
@@ -95,7 +95,7 @@ It runs daily and on demand, never on a pull request: it starts the pinned
 server, builds the image and disk, boots the VM and runs the instrumented
 session. The join unit runs before GDM, and the session asserts the join, SSSD
 and the directory user. Verified 2026-10-27: `join_ok=yes`, `join_sssd=active`,
-`session_user=qa`, `oddjobd=active`. The login is **autologin**: PAM's session
+`session_user=ipauser`, `oddjobd=active`. The login is **autologin**: PAM's session
 phase, the greeter and the home policy run, but no password is typed.
 
 Three details that cost runs:
