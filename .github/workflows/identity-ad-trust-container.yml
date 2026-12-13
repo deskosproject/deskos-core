@@ -272,13 +272,14 @@ jobs:
           # ticket in the IPA realm, and the cross-realm TGT in klist.
           printf '%s\n' "$AD_USER_PASSWORD" |
             sudo podman exec -i deskos-freeipa kinit aduser@AD.EXAMPLE.COM
-          # The first cross-realm TGS after the trust is established is
-          # rejected by the IPA KDC with "HANDLE_AUTHDATA" while its MS-PAC
-          # state initializes; the same request succeeds seconds later with the
-          # same ticket and packages (#598). Retry a bounded number of times:
-          # the check still fails if the exchange never works.
+          # The first cross-realm TGS after the trust is established can be
+          # rejected by the IPA KDC with "HANDLE_AUTHDATA" while the background
+          # SID generator and the MS-PAC state initialize; the same request
+          # succeeds seconds later with the same ticket and packages (#598).
+          # Retry a bounded number of times: the check still fails if the
+          # exchange never works.
           n=0
-          until [ "$n" -ge 5 ]; do
+          until [ "$n" -ge 12 ]; do
             n=$((n + 1))
             if sudo podman exec deskos-freeipa kvno -S host idm1.idm.example.com | tee /tmp/kvno.txt; then
               break
