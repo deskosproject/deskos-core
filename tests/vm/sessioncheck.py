@@ -1611,6 +1611,10 @@ def credentials(mode, seed_skel=False, app=None, skel_rels=(), dconf_keys=(), dc
                                 gdm_user=gdm_user, reads=bool(reads))
         creds["sysusers.extra"] = f'u {USER} {UID} "DeskOS QA" {HOME} /bin/bash\n'
         tmpfiles += [
+            # The offline check boots the disk the online run locked. The
+            # trigger and the previous results live here; clear them at boot,
+            # then recreate the directory the session script uses.
+            "r /var/tmp/deskos-qa - - - -",
             "d /var/tmp/deskos-qa 1777 root root -",
             f"d {HOME} 0700 {USER} {USER} -",
             f"d {HOME}/.config 0755 {USER} {USER} -",
