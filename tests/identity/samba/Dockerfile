@@ -14,19 +14,19 @@
 # job records `samba --version` in the evidence, and this image is built in the
 # run, never published.
 #
-# Samba is pinned to 4.25.0-3, the release before the regression: 4.25.1-1
-# passed on 2026-11-27, 12-02 and 12-06, and 4.25.2-2 started rejecting the TGS
-# at the authorization-data layer ("HANDLE_AUTHDATA"). 4.25.1 is no longer in
-# the mirrors, and 4.25.0 is in the release repository, so this pin survives a
-# fresh build. The base stays a moving tag; what is fixed is Samba. Bump it
-# when Fedora ships a 4.25.x that completes the trust again.
+# Samba is not pinned. The trust check used to fail with "HANDLE_AUTHDATA" and a
+# pin to 4.25.0-3 was read as its fix. #598 shows the same request failing and
+# then succeeding five seconds later with identical packages, on Samba 4.25.0
+# and 4.25.2 alike: the rejection is the IPA KDC's first cross-realm TGS while
+# its MS-PAC state initializes, so the harness retries `kvno` and this image
+# follows the Fedora repository. The base stays a moving tag for the same
+# reason as the FreeIPA fixture: a throwaway image built in the run, never
+# published.
 FROM registry.fedoraproject.org/fedora:45
 
 RUN dnf install -y --setopt=install_weak_deps=False \
-      'samba-2:4.25.0-3.fc45' 'samba-client-2:4.25.0-3.fc45' \
-      'samba-dc-2:4.25.0-3.fc45' 'samba-common-tools-2:4.25.0-3.fc45' \
-      'python3-samba-2:4.25.0-3.fc45' \
-      krb5-workstation bind-utils iproute \
+      samba samba-dc samba-client samba-common-tools \
+      python3-samba krb5-workstation bind-utils iproute \
  && dnf clean all
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
