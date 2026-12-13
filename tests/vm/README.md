@@ -62,6 +62,12 @@ false, headless Firefox on `10.0.2.2`, `deskos report` naming the workstation,
 unexpected system units. Results are in `session.md`, `session.json` and
 `journal.txt`.
 
+`session.md` marks each check `PASS` or `FAIL`, matching the run's own result.
+A read the guest could not make does not pass the gate on its own: the check
+fails unless another axis carried the claim, and `unread` names what was
+missing. There is no third `SKIP` label that would hide which of the two
+happened.
+
 ### Every default the plan declares
 
 The lists come from the plan, so a later default needs no harness edit. Two
