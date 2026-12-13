@@ -678,10 +678,12 @@ def run(args):
                     # A broken pipe means QEMU closed the VNC client, which it
                     # does when the display mode changes under it: the keys were
                     # not delivered, so this is another round, not the end.
-                    # Measured on run 42309673200, round 2.
+                    # Measured on run 42309673200, round 2. It is not a failure
+                    # either: the trust run of 2026-12-12 failed with a single
+                    # "login round 3: Broken pipe" while later rounds were still
+                    # allowed. Only exhausted rounds fail the boot.
                     pending["rounds"] += 1
                     pending["next"] = time.monotonic() + LOGIN_RETRY_AFTER
-                    summary["failures"].append(f"login round {pending['rounds']}: {exc}")
                     summary.setdefault("login_rounds", []).append(
                         {"round": pending["rounds"], "t": round(time.monotonic() - t0, 1),
                          "error": str(exc)})
