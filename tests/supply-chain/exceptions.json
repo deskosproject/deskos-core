@@ -196,19 +196,6 @@
       ]
     },
     {
-      "id": "CVE-2026-115905",
-      "kind": "accepted-risk-upstream-package",
-      "reason": "Accepted by the owner on 2026-11-04 for the 2026-11-13 CentOS Stream 10 base. Red Hat rates the CVE Critical (CVSS 3.1 8.1, draft), records RHEL 10 firefox as Affected and publishes no fixed build: the flaw is in the zip streaming extractor, the package is the vendor's, and DeskOS neither builds nor patches it. Blocking the fleet would not reduce the risk; the fix is Red Hat's rebuild in a later base. The tracked issue is #420, and the base bump that carries it closes the entry. This record makes the acceptance explicit and expires on the review date below. Matches re-read from the 2026-11-13 base scan on 2026-11-24; the acceptance stands.",
-      "matches": [
-        {
-          "package": "firefox",
-          "type": "rpm",
-          "version": "153.7.0-1.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        }
-      ]
-    },
-    {
       "id": "CVE-2026-91949",
       "kind": "accepted-risk-upstream-package",
       "reason": "Accepted by the owner on 2026-11-24 for the 2026-11-13 CentOS Stream 10 base. freerdp-libs and libwinpr 3.32.2-1.el10 are the newest the CentOS Stream 10 repositories serve, and DeskOS neither builds nor patches them: the fix is the distribution's rebuild. Re-check on the review date below and drop the entry once the rebuild lands.",
