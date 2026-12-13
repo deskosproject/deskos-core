@@ -145,6 +145,17 @@ runner's resolver for the zone.
   guess. The second repeats the fixture, boots the identity client, joins it to
   FreeIPA and logs in at GDM as `aduser@ad.example.com`, the account that lives in
   AD, through the trust.
+- **The first TGS can be rejected while the IPA KDC initializes.** After
+  `ipa-adtrust-install`, the SID generator runs as a background 389-ds task.
+  The fixture restarts `krb5kdc` after the installer and the run retries the
+  TGS for 60 s; the same ticket then issues. Without the restart the first
+  cross-realm request fails with `HANDLE_AUTHDATA` (#598).
+- **AD has no POSIX attributes.** The DC fixture creates a plain Windows
+  account; SSSD maps the SID (direct AD) or the trust's ID range (IPA), and the
+  session reads the home the client resolved. The home's SELinux context comes
+  from the platform's `oddjobd` drop-in (#596).
+- **Distinct account names.** The IPA and AD fixtures use `ipauser` and
+  `aduser`, so a passing IPA run and a failing AD run cannot be confused.
 - **Not a real user's password.** The fixture generates one per run, and the
   disposable DC turns off its complexity rule so the keyboard path stays
   lowercase; it is a test credential, not a directory policy.
