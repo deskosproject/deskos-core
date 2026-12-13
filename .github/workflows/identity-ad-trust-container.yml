@@ -13,6 +13,16 @@ on:
   schedule:
     - cron: '43 5 * * *'
   workflow_dispatch:
+    inputs:
+      samba:
+        description: Samba build for the DC fixture
+        type: choice
+        options: [pinned, latest]
+        default: pinned
+      desktop:
+        description: Run the desktop login job
+        type: boolean
+        default: true
   pull_request:
     paths:
       - .github/workflows/identity-ad-trust-container.yml
@@ -30,10 +40,17 @@ permissions:
   contents: read
 
 concurrency:
-  group: identity-ad-trust-container-${{ github.ref }}
+  # The canary dispatches the same workflow with the repository's Samba; it must
+  # not cancel (or be cancelled by) the pinned daily run for the same ref.
+  group: identity-ad-trust-container-${{ github.ref }}-${{ github.event.inputs.samba || 'pinned' }}
   cancel-in-progress: true
 
 env:
+  # The DC fixture pins Samba (tests/identity/samba/Dockerfile). A dispatch
+  # with `samba: latest` builds the same fixture from the package the Fedora
+  # repository serves that day; samba-canary.yml uses it to know when the pin
+  # can go. Schedule and pull requests always build the pinned fixture.
+  SAMBA_PIN: ${{ github.event.inputs.samba == 'latest' && '0' || '1' }}
   AD_IMAGE: localhost/deskos-ad-trust:ci
   # One network, fixed addresses. A podman restart can take a new address, and
   # that is what made the first VM attempts talk to a dead DC (issue #436).
@@ -90,7 +107,7 @@ jobs:
         # that the Debian build rejected at the PAC layer (run 42386803763
         # against 42416547551).
         timeout-minutes: 20
-        run: sudo podman build -t "$AD_IMAGE" tests/identity/samba
+        run: sudo podman build --build-arg SAMBA_PIN="$SAMBA_PIN" -t "$AD_IMAGE" tests/identity/samba
 
       - name: Start the AD DC
         run: |
@@ -310,6 +327,8 @@ jobs:
           sudo podman inspect deskos-ad --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' > evidence/ad-state.txt 2>&1 || true
           sudo podman logs deskos-ad > evidence/ad-dc.log 2>&1 || true
           sudo podman exec deskos-ad samba-tool user show qa > evidence/ad-user-directory.txt 2>&1 || true
+          # The canary reads this to name the exact build that fixed the trust.
+          sudo podman exec deskos-ad samba --version > evidence/samba-version.txt 2>&1 || true
           sudo chown -R "$(id -u):$(id -g)" evidence 2>/dev/null || true
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -333,7 +352,9 @@ jobs:
   # broken trust is not reported twice.
   desktop:
     needs: trust
-    if: needs.trust.result == 'success'
+    # A dispatch can stop at the trust: samba-canary.yml only needs the
+    # Kerberos half, and the desktop job builds and boots the client image.
+    if: needs.trust.result == 'success' && github.event.inputs.desktop != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
@@ -383,7 +404,7 @@ jobs:
         # that the Debian build rejected at the PAC layer (run 42386803763
         # against 42416547551).
         timeout-minutes: 20
-        run: sudo podman build -t "$AD_IMAGE" tests/identity/samba
+        run: sudo podman build --build-arg SAMBA_PIN="$SAMBA_PIN" -t "$AD_IMAGE" tests/identity/samba
 
       - name: Start the AD DC
         run: |

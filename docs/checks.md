@@ -20,6 +20,7 @@ Required status checks are a GitHub setting outside the repository.
 | `release.yml` | tag `v*` | CI, release binaries, checksums and the `deskosctl` tool image | GitHub Release, signatures |
 | `tool-image.yml` | `Containerfile` or compiler paths; dispatch | the `deskosctl` container builds and runs | job log |
 | `mirror-fedora.yml` | dispatch | a Fedora base is mirrored to DeskOS Quay | job log |
+| `samba-canary.yml` | Wednesdays 13:17 UTC; dispatch | the Samba the Fedora repository serves completes the cross-realm TGS, or the pin in the DC fixture still earns its place | job log, one issue when it passes |
 | `renovate.yml` | daily; dispatch | opens pin-update pull requests; it never merges | pull requests |
 | `identity-freeipa.yml` | daily 04:23 UTC; dispatch; pull request when the identity fixture or the session harness changes | a client image joins a disposable FreeIPA realm and the session proves the login | summary, frames |
 | `identity-ad.yml` | daily 04:47 UTC; dispatch; pull request when the identity fixture or the session harness changes | the same, against a disposable Samba AD domain controller | summary, frames |

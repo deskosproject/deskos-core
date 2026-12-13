@@ -1,0 +1,132 @@
+name: samba-canary
+
+# The DC fixture pins Samba (tests/identity/samba/Dockerfile) to 4.25.0-3
+# because 4.25.2-2 rejects the cross-realm TGS at the authorization-data layer
+# ("HANDLE_AUTHDATA", issue #575, pinned in #593). A pin is a workaround, so it
+# carries its own question: this probe runs the same trust fixture with the
+# Samba the Fedora repository serves that day and reports what it found.
+#
+# Red means the pin still earns its place. Green opens one issue to bump it.
+# The probe itself is green either way: it reports, it does not gate, and it
+# never merges or moves a pin. It is deliberately absent from
+# scheduled-failure's list, whose rule is that a red scheduled run is a check
+# that stopped happening; here a red run is the answer.
+on:
+  schedule:
+    # Wednesday, away from the 05:43 UTC trust run and 06:17 publish windows.
+    - cron: '17 13 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+  issues: write
+
+concurrency:
+  group: samba-canary
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Dispatch the trust fixture with the repository's Samba
+        id: dispatch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          gh workflow run identity-ad-trust-container.yml \
+            --ref "$GITHUB_REF_NAME" -f samba=latest -f desktop=false
+          id=""
+          for _ in $(seq 1 30); do
+            sleep 6
+            id="$(gh run list --workflow identity-ad-trust-container.yml \
+              --event workflow_dispatch --branch "$GITHUB_REF_NAME" --limit 1 \
+              --json databaseId,createdAt \
+              --jq ".[0] | select(.createdAt >= \"${started}\") | .databaseId")"
+            [ -n "$id" ] && break
+          done
+          if [ -z "$id" ]; then
+            echo "::error::the dispatch registered no run"
+            exit 1
+          fi
+          echo "run_id=$id" >> "$GITHUB_OUTPUT"
+          echo "dispatched run $id"
+
+      - name: Wait for the probe
+        id: wait
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          id="${{ steps.dispatch.outputs.run_id }}"
+          status=queued
+          conclusion=""
+          for _ in $(seq 1 160); do
+            read -r status conclusion < <(gh run view "$id" \
+              --json status,conclusion --jq '.status+" "+(.conclusion//"")')
+            [ "$status" = completed ] && break
+            sleep 30
+          done
+          echo "probe $id: $status ${conclusion:-unknown}"
+          echo "conclusion=${conclusion:-unknown}" >> "$GITHUB_OUTPUT"
+
+      - name: Report
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ steps.dispatch.outputs.run_id }}
+          CONCLUSION: ${{ steps.wait.outputs.conclusion }}
+        run: |
+          set -euo pipefail
+          url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
+          echo "probe ${url}: ${CONCLUSION}"
+          # The trust job records `samba --version`; name the build the probe
+          # actually installed instead of pointing at the artifact alone.
+          version=""
+          if gh run download "$RUN_ID" -n identity-ad-trust-container-evidence \
+               -D "$RUNNER_TEMP/samba-evidence" >/dev/null 2>&1; then
+            version="$(head -1 "$RUNNER_TEMP/samba-evidence/samba-version.txt" 2>/dev/null || true)"
+          fi
+          if [ "$CONCLUSION" != "success" ]; then
+            {
+              echo "### Samba canary: still regressing"
+              echo
+              echo "The Samba the Fedora repository serves does not complete the cross-realm TGS."
+              echo "The pin in \`tests/identity/samba/Dockerfile\` still earns its place."
+              echo
+              echo "Installed: ${version:-not recorded}"
+              echo
+              echo "Probe: ${url}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          title="samba-canary: upstream Samba completes the trust again"
+          existing="$(curl -fsS -G \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            --data-urlencode "q=repo:${GITHUB_REPOSITORY} is:issue is:open in:title \"${title}\"" \
+            "https://api.github.com/search/issues" | jq -r '.items[0].number // empty')"
+          if [ -n "$existing" ]; then
+            echo "issue #${existing} is already open"
+            exit 0
+          fi
+          {
+            echo "The probe run ${url} built the AD DC fixture with the Samba the"
+            echo "Fedora repository serves and completed the cross-realm TGS,"
+            echo "including \`kvno\`."
+            echo
+            echo "Installed: ${version:-not recorded in the evidence}"
+            echo
+            echo "Scope: this is the Kerberos half (\`desktop=false\`). It proves the"
+            echo "cross-realm TGS and \`kvno\`; it does not prove GDM, the session or"
+            echo "the home directory."
+            echo
+            echo "Bump the pin in \`tests/identity/samba/Dockerfile\` to that build,"
+            echo "and drop this issue. The probe will go red again only when a later"
+            echo "Samba regresses."
+          } > /tmp/samba-canary-issue.md
+          gh issue create --title "$title" --body-file /tmp/samba-canary-issue.md
+          echo "opened the bump issue"
