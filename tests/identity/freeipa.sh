@@ -140,6 +140,18 @@ case "${1:-}" in
     # The installer restarts services; a ticket obtained before it can be stale
     # when the next command reaches the API.
     printf '%s\n' "$FREEIPA_PASSWORD" | podman exec -i "$name" kinit admin
+    # adtrust-install starts the SID generator as a background 389-ds task and
+    # restarts the KDC. A KDC that loaded the domain attributes before the task
+    # finished rejects the first cross-realm TGS with HANDLE_AUTHDATA (EINVAL),
+    # and retrying does not help until it reloads. Wait for the host principal's
+    # SID, then restart the KDC so it reads it.
+    podman exec "$name" bash -lc '
+      for _ in $(seq 1 60); do
+        ipa host-show "$(hostname)" --all 2>/dev/null | grep -q ipaNTSecurityIdentifier && exit 0
+        sleep 2
+      done
+      exit 1'
+    podman exec "$name" systemctl restart krb5kdc
     # The AD zone is not signed. Validation rejects the forwarded SOA and
     # trust-add cannot read the domain. Red Hat documents the switch in
     # /etc/named/ipa-options-ext.conf (solution 1400113), and `ipa dnsconfig-mod`
