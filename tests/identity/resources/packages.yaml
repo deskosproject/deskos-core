@@ -28,3 +28,5 @@ spec:
     # and semanage come from these tools.
     - oddjob-mkhomedir
     - libselinux-utils
+    # The oddjobd drop-in adds the home file contexts with semanage at start.
+    - policycoreutils-python-utils
