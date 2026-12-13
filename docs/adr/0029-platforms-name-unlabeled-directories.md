@@ -76,3 +76,15 @@ directory labeled, both lines are no-ops.
   directory, which the platform resource review catches.
 - When a base ships `var/home` with `home_root_t`, the declaration can be
   removed; leaving it is harmless.
+
+## Update (2026-12-13): homes of directory users
+
+`/var/home` is `home_root_t`, but its children had no rule. Users that exist
+only in a directory (SSSD, AD, a trust) are not in `/etc/passwd`, so
+`genhomedircon` generates nothing for their home; `oddjob-mkhomedir` resolves
+the new directory with `matchpathcon` and, with no rule, asks for `default_t`,
+which `oddjob_mkhomedir_t` cannot create (#596). The test fixture adds the local
+contexts with `semanage` from its own credential before the login. The platform
+cannot ship them through `system_files` today: only systemd drop-ins and
+tmpfiles.d entries are accepted, and a static drop-in may not carry a command.
+The product gap stays in #596; the fixture proves the labels fix it.

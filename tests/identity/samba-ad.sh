@@ -3,7 +3,7 @@
 #
 #   AD_IMAGE=localhost/deskos-ad:test ADMIN_PASSWORD=… sudo -E tests/identity/samba-ad.sh start
 #   sudo tests/identity/samba-ad.sh status
-#   AD_USER=qa AD_USER_PASSWORD=… sudo -E tests/identity/samba-ad.sh user
+#   AD_USER=aduser AD_USER_PASSWORD=… sudo -E tests/identity/samba-ad.sh user
 #   sudo tests/identity/samba-ad.sh purge
 #
 # The realm is throwaway and the container keeps no volume: every start
@@ -75,8 +75,10 @@ case "${1:-}" in
   user)
     : "${AD_USER:?set AD_USER}"
     : "${AD_USER_PASSWORD:?set AD_USER_PASSWORD}"
-    uid=${AD_USER_UID:-10000}
-    gid=${AD_USER_GID:-10000}
+    # AD has no POSIX attributes. The clients derive uid, gid and home from
+    # SSSD's SID mapping (direct AD) or from the trust's ID range (IPA), so the
+    # fixture creates a plain Windows account and does not burn POSIX values
+    # into it. The checks read whichever home the client resolved.
     # The DC is a throwaway fixture with one generated password. Its default
     # complexity rule is for a real directory; turning it off lets the login
     # path use a lowercase password, which the VNC keyboard types without a
@@ -87,9 +89,6 @@ case "${1:-}" in
         podman exec -i "$name" samba-tool user add "$AD_USER" \
           --given-name="${AD_USER_FIRST:-DeskOS}" \
           --surname="${AD_USER_LAST:-QA}" \
-          --uid-number="$uid" --gid-number="$gid" \
-          --unix-home="/home/$AD_USER" \
-          --login-shell=/bin/bash \
           --gecos="DeskOS QA" >/dev/null 2>&1; then
       printf '%s\n%s\n' "$AD_USER_PASSWORD" "$AD_USER_PASSWORD" |
         podman exec -i "$name" samba-tool user setpassword "$AD_USER" >/dev/null

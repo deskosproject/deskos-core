@@ -23,5 +23,10 @@ spec:
     # kinit and klist: the join waits for an authenticated exchange instead of a
     # DNS answer, and the report reads the keytab it produced.
     - krb5-workstation
-    # The home policy both clients use.
+    # The home policy both clients use. The directory users have no local
+    # passwd entry, so the fixture labels /home children itself: matchpathcon
+    # and semanage come from these tools.
     - oddjob-mkhomedir
+    - libselinux-utils
+    # The oddjobd drop-in adds the home file contexts with semanage at start.
+    - policycoreutils-python-utils

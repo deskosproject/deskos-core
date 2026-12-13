@@ -80,6 +80,7 @@ TRAY_SCRIPT_PATH = "/var/lib/deskos-qa/tray-check.sh"
 # reads the status file it leaves behind.
 JOIN_SCRIPT_PATH = "/var/lib/deskos-qa/join.sh"
 JOIN_STATUS_SCRIPT_PATH = "/var/lib/deskos-qa/join-status.sh"
+HOME_CONTEXT_SCRIPT_PATH = "/var/lib/deskos-qa/home-context.sh"
 JOIN_CLIENT_SCRIPT_PATH = "/var/lib/deskos-qa/join-client.sh"
 WATCHDOG_SCRIPT_PATH = "/var/lib/deskos-qa/watchdog.sh"
 JOIN_ENV_PATH = "/var/lib/deskos-qa/join.env"
@@ -473,14 +474,16 @@ sssctl debug-level 9 >/dev/null 2>&1 || true
     echo "join_home_before=missing"
   fi
   echo "home_root_label=$(ls -Zd /var/home 2>/dev/null | awk '{print $1}')"
+  echo "home_context=$(matchpathcon -n "$join_home" 2>/dev/null)"
 } > /var/lib/deskos-qa/join.status
 chmod 0644 /var/lib/deskos-qa/join.status
 """
 
 JOIN_AD = """#!/bin/bash
 set -u
-# A real AD join: discovery through DNS, realmd with Samba's client, sssd-ad. The POSIX
-# attributes live in the directory, so the Unix identity comes from the realm.
+# A real AD join: discovery through DNS, realmd with Samba's client, sssd-ad.
+# AD has no POSIX attributes: sssd maps the SID to a uid, gid and home, and the
+# session check reads whichever identity it resolved.
 #
 # realmd refuses a machine whose name is not a resolvable FQDN.
 ad_host="${JOIN_HOSTNAME:-deskos-qa.$REALM_DOMAIN}"
@@ -535,6 +538,7 @@ realm permit --all || echo "realm permit exited $?"
 # realmd configures sssd but not the home policy nor oddjob.
 authselect select sssd with-mkhomedir --force || true
 systemctl enable --now oddjobd || true
+/bin/bash /var/lib/deskos-qa/home-context.sh || true
 
 # sssd starts at boot, before this unit points the guest at the realm's DNS, so
 # it can come up already marked offline. Restart it with debug on, pin the
@@ -567,6 +571,8 @@ ipa-client-install --unattended --force --hostname="$join_host" \
     --domain="$REALM_DOMAIN" --realm="$REALM_NAME" \
     --server="$REALM_SERVER" --principal="$JOIN_PRINCIPAL" --password="$JOIN_PASSWORD" \
     --mkhomedir --no-ntp --force-join || exit 1
+/bin/bash /var/lib/deskos-qa/home-context.sh || true
+
 
 # SSSD's krb5_child runs as the user whose login is being checked, and it reads
 # /etc/krb5.conf to find the realm. ipa-client-install can leave it 0640, and a
@@ -593,6 +599,19 @@ if [ "$trust_domain" != "$JOIN_USER" ] && [ "$trust_domain" != "$REALM_DOMAIN" ]
   systemctl restart sssd || true
 fi
 exit 0
+"""
+
+
+def home_context_script():
+    """Label a directory user's home the way a local home is labelled.
+
+    The clients resolve the home with matchpathcon. A user that exists only in a
+    directory has no /etc/passwd entry, so genhomedircon has no rule and the
+    helper asks for default_t, which oddjob_mkhomedir_t cannot create (#596).
+    """
+    return """#!/bin/bash
+semanage fcontext -a -t user_home_dir_t '/home/[^/]+' 2>/dev/null || true
+semanage fcontext -a -t user_home_t '/home/[^/]+(/.*)?' 2>/dev/null || true
 """
 
 
@@ -1686,6 +1705,7 @@ def credentials(mode, seed_skel=False, app=None, skel_rels=(), dconf_keys=(), dc
                 f"f {JOIN_TRUST_STATUS_PATH} 0755 root root - {tmpfiles_arg(JOIN_TRUST_STATUS)}",
                 f"f {REPORT_NO_SESSION_PATH} 0755 root root - {tmpfiles_arg(REPORT_NO_SESSION)}",
                 f"f {JOIN_ENV_PATH} 0600 root root - {tmpfiles_arg(join_environment(join))}",
+                f"f {HOME_CONTEXT_SCRIPT_PATH} 0755 root root - {tmpfiles_arg(home_context_script())}",
             ]
             creds["systemd.extra-unit.deskos-qa-join.service"] = (
                 "[Unit]\nDescription=Join the disposable FreeIPA realm (DeskOS QA)\n"
@@ -2285,7 +2305,8 @@ def evaluate(values, plan, journal="", skel_rels=(), offline=False, join_user=No
         check("the login created the home for that user",
               values.get("join_home_before") == "missing" and uid is not None and owner == uid,
               f"join_home_before={values.get('join_home_before')} "
-              f"home_owner={values.get('home_owner')} uid={uid}")
+              f"home_owner={values.get('home_owner')} uid={uid} "
+              f"home_root={values.get('home_root_label') or 'unread'}")
         # Name the labeling failure instead of leaving it as "no home": a
         # directory created before the policy loads stays default_t, and a
         # confined oddjob_mkhomedir_t cannot create inside it (issue #409).

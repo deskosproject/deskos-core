@@ -163,13 +163,13 @@ jobs:
       - name: Create the directory user
         run: |
           set -euo pipefail
-          export FREEIPA_USER=qa
+          export FREEIPA_USER=ipauser
           user_password="$(openssl rand -hex 24)"
           echo "::add-mask::$user_password"
           echo "FREEIPA_USER_PASSWORD=$user_password" >> "$GITHUB_ENV"
           export FREEIPA_USER_PASSWORD="$user_password"
           sudo -E tests/identity/freeipa.sh user
-          sudo podman exec deskos-freeipa ipa user-show qa
+          sudo podman exec deskos-freeipa ipa user-show ipauser
 
       - name: Join the identity VM and check the session
         timeout-minutes: 30
@@ -178,7 +178,7 @@ jobs:
             --disk "$WORK/output/qcow2/disk.qcow2" --plan ctx/plan.json \
             --out "$WORK/session" --boot-timeout 900 \
             --join-domain idm.example.com --join-realm IDM.EXAMPLE.COM --join-server idm1.idm.example.com \
-            --join-principal admin --join-password "$FREEIPA_PASSWORD" --join-user qa \
+            --join-principal admin --join-password "$FREEIPA_PASSWORD" --join-user ipauser \
             --join-dns 10.0.2.2 \
             --gdm-login --gdm-password "$FREEIPA_USER_PASSWORD"
 
@@ -197,7 +197,7 @@ jobs:
           sudo podman cp deskos-freeipa:/var/log evidence/container-var-log > evidence/cp.log 2>&1 || true
           sudo podman cp deskos-freeipa:/run/ipa/exit_code evidence/exit_code.txt >> evidence/cp.log 2>&1 || true
           sudo -E tests/identity/freeipa.sh status > evidence/ipactl.txt 2>&1 || true
-          sudo podman exec deskos-freeipa ipa user-show qa > evidence/user.txt 2>&1 || true
+          sudo podman exec deskos-freeipa ipa user-show ipauser > evidence/user.txt 2>&1 || true
           # The container's log tree is root-owned and has directories the runner
           # cannot read; the artifact upload fails on the first of them.
           sudo chown -R "$(id -u):$(id -g)" evidence 2>/dev/null || true

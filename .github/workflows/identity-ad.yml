@@ -180,7 +180,7 @@ jobs:
       - name: Create the directory user
         run: |
           set -euo pipefail
-          export AD_USER=qa
+          export AD_USER=aduser
           # The fixture turns complexity off, so the login path can stay
           # lowercase and the VNC keyboard never meets a Caps Lock state.
           user_password="$(openssl rand -hex 16)"
@@ -188,7 +188,7 @@ jobs:
           echo "AD_USER_PASSWORD=$user_password" >> "$GITHUB_ENV"
           export AD_USER_PASSWORD="$user_password"
           sudo -E tests/identity/samba-ad.sh user
-          sudo podman exec deskos-ad samba-tool user show qa
+          sudo podman exec deskos-ad samba-tool user show aduser
 
       - name: Join the identity VM, log in at GDM and check the session
         timeout-minutes: 30
@@ -209,7 +209,7 @@ jobs:
             --join-kind ad --join-domain ad.example.com --join-realm AD.EXAMPLE.COM \
             --join-server "$AD_SERVER_HOSTNAME" --join-dns 10.0.2.2 \
             --join-principal Administrator --join-password "$ADMIN_PASSWORD" \
-            --join-user qa@ad.example.com --gdm-login --gdm-password "$AD_USER_PASSWORD"
+            --join-user aduser@ad.example.com --gdm-login --gdm-password "$AD_USER_PASSWORD"
 
       - name: Collect evidence
         if: always()
@@ -223,7 +223,7 @@ jobs:
           sudo podman logs deskos-ad > evidence/ad-dc.log 2>&1 || true
           sudo podman exec deskos-ad samba --version > evidence/samba-version.txt 2>&1 || true
           sudo podman exec deskos-ad samba-tool domain level show > evidence/domain-level.txt 2>&1 || true
-          sudo podman exec deskos-ad samba-tool user show qa > evidence/user.txt 2>&1 || true
+          sudo podman exec deskos-ad samba-tool user show aduser > evidence/user.txt 2>&1 || true
           sudo -E tests/identity/samba-ad.sh status > evidence/srv.txt 2>&1 || true
           sudo chown -R "$(id -u):$(id -g)" evidence 2>/dev/null || true
 

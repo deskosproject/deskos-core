@@ -27,9 +27,9 @@ DeskOS supports the three arrangements a Linux fleet actually meets.
 
 | Directory | What the user types | What the machine runs |
 |---|---|---|
-| Active Directory, direct | `qa@ad.example.com` | `sssd-ad` against the domain |
+| Active Directory, direct | `aduser@ad.example.com` | `sssd-ad` against the domain |
 | FreeIPA | `qa@idm.example.com` | `ipa-client`, with HBAC and `sudo` policy |
-| FreeIPA with an AD trust | `qa@ad.example.com` | `ipa-client` plus the one-way trust |
+| FreeIPA with an AD trust | `aduser@ad.example.com` | `ipa-client` plus the one-way trust |
 
 The third is the common corporate case: the account lives in AD, the machine is
 enrolled in FreeIPA, and SSSD resolves the AD user through the trust. The user
