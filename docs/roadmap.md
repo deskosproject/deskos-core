@@ -7,7 +7,7 @@ configuration management is outside every milestone.
 |---|---|
 | Compiler | `v0.27.0` (2026-11-30): `PackageSet.systemGroups`, the group/GID ordering fix |
 | Bases | CentOS Stream 10 `0df2ed8f`, AlmaLinux 10 `4dc39c96` (10.3.20261212.0), Fedora 45 `45.20261207.0` (`6fed6c8b`), RHEL 10 `48666c59` (2026-12-10, kernel `264.24.1.el10_3`) |
-| Open | Satellite content source (#466), GNOME coverage (#448, #446), firefox CVE-2026-115905 (#420), and the registry prune tracked in the organization repository |
+| Open | Satellite content source (#466), GNOME coverage (#448, #446), and the registry prune tracked in the organization repository |
 
 ## Milestone 0: resource model (done)
 

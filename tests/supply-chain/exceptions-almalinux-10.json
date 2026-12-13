@@ -161,19 +161,6 @@
       ]
     },
     {
-      "id": "CVE-2026-115905",
-      "kind": "accepted-risk-upstream-package",
-      "reason": "Accepted by the owner on 2026-11-05 for the AlmaLinux 10 base 5ef1b06e. Red Hat rates the CVE Critical (CVSS 3.1 8.1, draft), records RHEL 10 firefox as Affected and publishes no fixed build: the flaw is in the zip streaming extractor, the package is the vendor's, and DeskOS neither builds nor patches it. Blocking the fleet would not reduce the risk; the fix is the distribution's rebuild in a later base. The tracked issue is #420, and the base bump that carries it closes the entry. This record makes the acceptance explicit and expires on the review date below.",
-      "matches": [
-        {
-          "package": "firefox",
-          "type": "rpm",
-          "version": "153.6.0-1.el10_2",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        }
-      ]
-    },
-    {
       "id": "CVE-2026-144304",
       "kind": "accepted-risk-upstream-package",
       "reason": "Accepted by the owner on 2026-12-12 for the AlmaLinux 10 base 10.3.20261212.0. Red Hat rates it Critical: the certifi CA bundle vendored by python3-pip-wheel still trusts eMudhra intermediates, the same distrust class already accepted for ca-certificates in CVE-2026-114406. AlmaLinux serves python3-pip-wheel 23.3.2-11.el10_2 as the newest build; DeskOS neither builds nor patches pip. Re-check on the review date and drop the entry when a rebuilt wheel lands.",
