@@ -13,6 +13,16 @@ on:
   schedule:
     - cron: '43 5 * * *'
   workflow_dispatch:
+    inputs:
+      samba:
+        description: Samba build for the DC fixture
+        type: choice
+        options: [pinned, latest]
+        default: pinned
+      desktop:
+        description: Run the desktop login job
+        type: boolean
+        default: true
   pull_request:
     paths:
       - .github/workflows/identity-ad-trust-container.yml
@@ -34,6 +44,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # The DC fixture pins Samba (tests/identity/samba/Dockerfile). A dispatch
+  # with `samba: latest` builds the same fixture from the package the Fedora
+  # repository serves that day; samba-canary.yml uses it to know when the pin
+  # can go. Schedule and pull requests always build the pinned fixture.
+  SAMBA_PIN: ${{ github.event.inputs.samba == 'latest' && '0' || '1' }}
   AD_IMAGE: localhost/deskos-ad-trust:ci
   # One network, fixed addresses. A podman restart can take a new address, and
   # that is what made the first VM attempts talk to a dead DC (issue #436).
@@ -90,7 +105,7 @@ jobs:
         # that the Debian build rejected at the PAC layer (run 42386803763
         # against 42416547551).
         timeout-minutes: 20
-        run: sudo podman build -t "$AD_IMAGE" tests/identity/samba
+        run: sudo podman build --build-arg SAMBA_PIN="$SAMBA_PIN" -t "$AD_IMAGE" tests/identity/samba
 
       - name: Start the AD DC
         run: |
@@ -333,7 +348,9 @@ jobs:
   # broken trust is not reported twice.
   desktop:
     needs: trust
-    if: needs.trust.result == 'success'
+    # A dispatch can stop at the trust: samba-canary.yml only needs the
+    # Kerberos half, and the desktop job builds and boots the client image.
+    if: needs.trust.result == 'success' && github.event.inputs.desktop != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
@@ -383,7 +400,7 @@ jobs:
         # that the Debian build rejected at the PAC layer (run 42386803763
         # against 42416547551).
         timeout-minutes: 20
-        run: sudo podman build -t "$AD_IMAGE" tests/identity/samba
+        run: sudo podman build --build-arg SAMBA_PIN="$SAMBA_PIN" -t "$AD_IMAGE" tests/identity/samba
 
       - name: Start the AD DC
         run: |
