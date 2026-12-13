@@ -83,12 +83,21 @@ jobs:
           set -euo pipefail
           url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
           echo "probe ${url}: ${CONCLUSION}"
+          # The trust job records `samba --version`; name the build the probe
+          # actually installed instead of pointing at the artifact alone.
+          version=""
+          if gh run download "$RUN_ID" -n identity-ad-trust-container-evidence \
+               -D "$RUNNER_TEMP/samba-evidence" >/dev/null 2>&1; then
+            version="$(head -1 "$RUNNER_TEMP/samba-evidence/samba-version.txt" 2>/dev/null || true)"
+          fi
           if [ "$CONCLUSION" != "success" ]; then
             {
               echo "### Samba canary: still regressing"
               echo
               echo "The Samba the Fedora repository serves does not complete the cross-realm TGS."
               echo "The pin in \`tests/identity/samba/Dockerfile\` still earns its place."
+              echo
+              echo "Installed: ${version:-not recorded}"
               echo
               echo "Probe: ${url}"
             } >> "$GITHUB_STEP_SUMMARY"
@@ -109,9 +118,15 @@ jobs:
             echo "Fedora repository serves and completed the cross-realm TGS,"
             echo "including \`kvno\`."
             echo
-            echo "Bump the pin in \`tests/identity/samba/Dockerfile\` to the version"
-            echo "recorded in that run's evidence, and drop this issue. The probe"
-            echo "will go red again only when a later Samba regresses."
+            echo "Installed: ${version:-not recorded in the evidence}"
+            echo
+            echo "Scope: this is the Kerberos half (\`desktop=false\`). It proves the"
+            echo "cross-realm TGS and \`kvno\`; it does not prove GDM, the session or"
+            echo "the home directory."
+            echo
+            echo "Bump the pin in \`tests/identity/samba/Dockerfile\` to that build,"
+            echo "and drop this issue. The probe will go red again only when a later"
+            echo "Samba regresses."
           } > /tmp/samba-canary-issue.md
           gh issue create --title "$title" --body-file /tmp/samba-canary-issue.md
           echo "opened the bump issue"

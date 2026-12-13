@@ -40,7 +40,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: identity-ad-trust-container-${{ github.ref }}
+  # The canary dispatches the same workflow with the repository's Samba; it must
+  # not cancel (or be cancelled by) the pinned daily run for the same ref.
+  group: identity-ad-trust-container-${{ github.ref }}-${{ github.event.inputs.samba || 'pinned' }}
   cancel-in-progress: true
 
 env:
@@ -325,6 +327,8 @@ jobs:
           sudo podman inspect deskos-ad --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' > evidence/ad-state.txt 2>&1 || true
           sudo podman logs deskos-ad > evidence/ad-dc.log 2>&1 || true
           sudo podman exec deskos-ad samba-tool user show qa > evidence/ad-user-directory.txt 2>&1 || true
+          # The canary reads this to name the exact build that fixed the trust.
+          sudo podman exec deskos-ad samba --version > evidence/samba-version.txt 2>&1 || true
           sudo chown -R "$(id -u):$(id -g)" evidence 2>/dev/null || true
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
