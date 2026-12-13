@@ -1531,7 +1531,7 @@ if [ ! -s {RESULTS} ]; then
 fi
 echo "system_failed_units=$(systemctl --failed --no-legend --plain | awk '{{print $1}}' | paste -sd, -)"
 echo "flatpak_preinstall=$(systemctl show deskos-flatpak-preinstall.service -p ActiveState -p Result --value | paste -sd/ -)"
-echo "lock_script_rm=$(grep -c 'rm -f /var/tmp/deskos-qa/locked' /var/lib/deskos-qa/lock-signal.sh 2>/dev/null || echo 0)"
+echo "lock_script_rm=$(grep -c 'rm -f' /var/lib/deskos-qa/lock-*.sh 2>/dev/null || echo 0)"
 echo "lock_trigger_at_report=$(test -e /var/tmp/deskos-qa/locked && echo present || echo absent)"
 echo "plymouth_theme=$(plymouth-set-default-theme)"
 echo "cmdline=$(cat /proc/cmdline)"
