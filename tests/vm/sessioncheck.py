@@ -2180,8 +2180,12 @@ def greeter_coverage(checks):
 
 
 def check_status(c):
-    if c.get("skipped"):
-        return "SKIP"
+    # `pass` is the verdict; `skipped` only records that a read did not happen.
+    # Printing SKIP for a check that failed (a family list the guest could not
+    # read, a Flatpak preinstall still downloading) contradicted the run's own
+    # result, and printing it for one that passed hid that the claim had been
+    # verified. An unread claim fails the gate unless another axis carries it,
+    # and `unread` plus the detail say what was missing.
     return "PASS" if c["pass"] else "FAIL"
 
 

@@ -695,6 +695,9 @@ class PlanBinariesTest(unittest.TestCase):
         c = self.binary_check(values)
         self.assertTrue(c["pass"])
         self.assertTrue(c["skipped"])
+        # It passed on the axis it measured, so the label says PASS; the detail
+        # names the read that did not happen (Codex, 2026-12-13).
+        self.assertEqual(sc.check_status(c), "PASS")
         self.assertIn("unreadable here", c["detail"])
         summary = sc.binary_summary(sc.evaluate(values, PLAN))
         self.assertEqual(summary["unreadable"], 1)
@@ -811,6 +814,16 @@ class PlanFontsTest(unittest.TestCase):
         self.assertFalse(c["pass"])
         self.assertTrue(c["skipped"])
         self.assertIn("could not be read here", c["detail"])
+        self.assertEqual(c["unread"], ["the family list"])
+
+    def test_an_unread_claim_is_fail_not_skip(self):
+        # The gate treats a read that did not happen as no pass; the label has to
+        # say the same, or session.md shows SKIP next to a failed run (Codex,
+        # 2026-12-13). What was missing is in `unread` and the detail, not in a
+        # third verdict.
+        c = self.family_check(GOOD, "Noto Sans")
+        self.assertFalse(c["pass"])
+        self.assertEqual(sc.check_status(c), "FAIL")
         self.assertEqual(c["unread"], ["the family list"])
 
     def test_a_size_with_decimals_does_not_hide_the_family(self):
