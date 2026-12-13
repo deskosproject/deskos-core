@@ -80,6 +80,7 @@ TRAY_SCRIPT_PATH = "/var/lib/deskos-qa/tray-check.sh"
 # reads the status file it leaves behind.
 JOIN_SCRIPT_PATH = "/var/lib/deskos-qa/join.sh"
 JOIN_STATUS_SCRIPT_PATH = "/var/lib/deskos-qa/join-status.sh"
+HOME_CONTEXT_SCRIPT_PATH = "/var/lib/deskos-qa/home-context.sh"
 JOIN_CLIENT_SCRIPT_PATH = "/var/lib/deskos-qa/join-client.sh"
 WATCHDOG_SCRIPT_PATH = "/var/lib/deskos-qa/watchdog.sh"
 JOIN_ENV_PATH = "/var/lib/deskos-qa/join.env"
@@ -537,6 +538,7 @@ realm permit --all || echo "realm permit exited $?"
 # realmd configures sssd but not the home policy nor oddjob.
 authselect select sssd with-mkhomedir --force || true
 systemctl enable --now oddjobd || true
+/bin/bash /var/lib/deskos-qa/home-context.sh || true
 
 # sssd starts at boot, before this unit points the guest at the realm's DNS, so
 # it can come up already marked offline. Restart it with debug on, pin the
@@ -569,6 +571,7 @@ ipa-client-install --unattended --force --hostname="$join_host" \
     --domain="$REALM_DOMAIN" --realm="$REALM_NAME" \
     --server="$REALM_SERVER" --principal="$JOIN_PRINCIPAL" --password="$JOIN_PASSWORD" \
     --mkhomedir --no-ntp --force-join || exit 1
+/bin/bash /var/lib/deskos-qa/home-context.sh || true
 
 
 # SSSD's krb5_child runs as the user whose login is being checked, and it reads
@@ -596,6 +599,19 @@ if [ "$trust_domain" != "$JOIN_USER" ] && [ "$trust_domain" != "$REALM_DOMAIN" ]
   systemctl restart sssd || true
 fi
 exit 0
+"""
+
+
+def home_context_script():
+    """Label a directory user's home the way a local home is labelled.
+
+    The clients resolve the home with matchpathcon. A user that exists only in a
+    directory has no /etc/passwd entry, so genhomedircon has no rule and the
+    helper asks for default_t, which oddjob_mkhomedir_t cannot create (#596).
+    """
+    return """#!/bin/bash
+semanage fcontext -a -t user_home_dir_t '/home/[^/]+' 2>/dev/null || true
+semanage fcontext -a -t user_home_t '/home/[^/]+(/.*)?' 2>/dev/null || true
 """
 
 
@@ -1689,6 +1705,7 @@ def credentials(mode, seed_skel=False, app=None, skel_rels=(), dconf_keys=(), dc
                 f"f {JOIN_TRUST_STATUS_PATH} 0755 root root - {tmpfiles_arg(JOIN_TRUST_STATUS)}",
                 f"f {REPORT_NO_SESSION_PATH} 0755 root root - {tmpfiles_arg(REPORT_NO_SESSION)}",
                 f"f {JOIN_ENV_PATH} 0600 root root - {tmpfiles_arg(join_environment(join))}",
+                f"f {HOME_CONTEXT_SCRIPT_PATH} 0755 root root - {tmpfiles_arg(home_context_script())}",
             ]
             creds["systemd.extra-unit.deskos-qa-join.service"] = (
                 "[Unit]\nDescription=Join the disposable FreeIPA realm (DeskOS QA)\n"

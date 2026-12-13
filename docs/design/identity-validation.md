@@ -152,8 +152,9 @@ runner's resolver for the zone.
   cross-realm request fails with `HANDLE_AUTHDATA` (#598).
 - **AD has no POSIX attributes.** The DC fixture creates a plain Windows
   account; SSSD maps the SID (direct AD) or the trust's ID range (IPA), and the
-  session reads the home the client resolved. The home's SELinux context comes
-  from the platform's `oddjobd` drop-in (#596).
+  session reads the home the client resolved. The fixture labels the home with
+  its own `semanage` credential; the platform mechanism is the product gap in
+  #596.
 - **Distinct account names.** The IPA and AD fixtures use `ipauser` and
   `aduser`, so a passing IPA run and a failing AD run cannot be confused.
 - **Not a real user's password.** The fixture generates one per run, and the
