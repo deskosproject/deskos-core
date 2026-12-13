@@ -781,12 +781,14 @@ echo "screen_locked=$(gdbus call --session --dest org.gnome.ScreenSaver \
   --method org.gnome.ScreenSaver.GetActive 2>/dev/null | tr -d '(), ' | tr 'A-Z' 'a-z')"
 # Wait for the preinstall unit to settle: it retries each minute, and a unit
 # still retrying is a read that did not happen, not a missing app.
+if [ "${{OFFLINE:-0}}" != "1" ]; then
 for i in $(seq 1 450); do
   case "$(systemctl is-active deskos-flatpak-preinstall.service 2>/dev/null)" in
     active|activating) sleep 2 ;;
     *) break ;;
   esac
 done
+fi
 echo "flatpak_apps=$(flatpak list --system --app --columns=application 2>/dev/null | paste -sd, -)"
 # The runtime tool the field checklist uses must read the plan this image
 # carries and name this workstation; a shipped binary that cannot is a defect
@@ -841,7 +843,7 @@ def session_reads(dconf_keys=(), dconf_db=None, vendor_keys=(), enabled_extensio
 
 def session_script(seed_skel, app, skel_rels, dconf_keys=(), dconf_db=None, vendor_keys=(), enabled_extensions=(),
                    binaries=(), dconf_locks=(), join=None, font_families=(), network_profiles=(), gdm_user=None,
-                   reads=False):
+                   reads=False, offline=False):
     """The script the desktop autostart runs inside the GNOME session.
 
     It records the session state. With seed_skel it copies /etc/skel into the
@@ -899,6 +901,7 @@ def session_script(seed_skel, app, skel_rels, dconf_keys=(), dconf_db=None, vend
     tray = f". {TRAY_SCRIPT_PATH}\n" if "appindicatorsupport@rgcjonas.gmail.com" in enabled_extensions else ""
     font_reads_fragment = font_reads() if font_families else ""
     network_reads_fragment = network_reads() if network_profiles else ""
+    probe_offline = "OFFLINE=1 " if offline else ""
     script = f"""#!/bin/bash
 # Runs inside the autologin GNOME session; records what the session sees.
 {seed}{launch}sleep 20
@@ -925,7 +928,7 @@ echo "firefox_present=$(command -v firefox >/dev/null 2>&1 && echo yes || echo n
 timeout 120 firefox --headless --screenshot /var/tmp/deskos-qa/firefox.png about:blank >/dev/null 2>&1
 echo "firefox_headless_exit=$?"
 test -s /var/tmp/deskos-qa/firefox.png && echo "firefox_screenshot=yes" || echo "firefox_screenshot=no"
-"{QA_PROBE_PATH}"
+{probe_offline}"{QA_PROBE_PATH}"
 }} > "$out.tmp"
 mv "$out.tmp" "$out"
 """
@@ -1403,6 +1406,10 @@ def lock_signal():
     waits for the probe's trigger, then prints the marker the host watches for.
     """
     return f"""#!/bin/bash
+# The offline check boots the disk the online run locked: its trigger is still
+# in /var/tmp, and this unit would announce a lock at boot, making the host
+# type into the greeter and the autologin never report. Start from nothing.
+rm -f {LOCK_TRIGGER_PATH}
 for i in $(seq 1 900); do
   test -e {LOCK_TRIGGER_PATH} && break
   sleep 1
@@ -1527,6 +1534,8 @@ if [ ! -s {RESULTS} ]; then
 fi
 echo "system_failed_units=$(systemctl --failed --no-legend --plain | awk '{{print $1}}' | paste -sd, -)"
 echo "flatpak_preinstall=$(systemctl show deskos-flatpak-preinstall.service -p ActiveState -p Result --value | paste -sd/ -)"
+echo "lock_script_rm=$(grep -c 'rm -f' /var/lib/deskos-qa/lock-*.sh 2>/dev/null || echo 0)"
+echo "lock_trigger_at_report=$(test -e /var/tmp/deskos-qa/locked && echo present || echo absent)"
 echo "plymouth_theme=$(plymouth-set-default-theme)"
 echo "cmdline=$(cat /proc/cmdline)"
 echo "avc_denials=$(grep -c 'avc:  denied' /var/log/audit/audit.log 2>/dev/null || echo 0)"
@@ -1590,7 +1599,7 @@ def tmpfiles_arg(text):
 
 def credentials(mode, seed_skel=False, app=None, skel_rels=(), dconf_keys=(), dconf_db=None, vendor_keys=(),
                 enabled_extensions=(), binaries=(), browser_url="", locks=(), join=None, gdm_user=None,
-                gdm_login=False, font_families=(), network_profiles=()):
+                gdm_login=False, font_families=(), network_profiles=(), offline=False):
     report = REPORT_SESSION if mode == "session" else REPORT_JOURNAL
     target = "graphical.target" if mode == "session" else "multi-user.target"
     tmpfiles = [
@@ -1604,9 +1613,13 @@ def credentials(mode, seed_skel=False, app=None, skel_rels=(), dconf_keys=(), dc
             tmpfiles.append(f"f {QA_READS_PATH} 0644 root root - {tmpfiles_arg(reads)}")
         script = session_script(seed_skel, app, skel_rels, dconf_keys, dconf_db, vendor_keys, enabled_extensions,
                                 binaries, locks, join, font_families, network_profiles,
-                                gdm_user=gdm_user, reads=bool(reads))
+                                gdm_user=gdm_user, reads=bool(reads), offline=offline)
         creds["sysusers.extra"] = f'u {USER} {UID} "DeskOS QA" {HOME} /bin/bash\n'
         tmpfiles += [
+            # The offline check boots the disk the online run locked. The
+            # trigger and the previous results live here; clear them at boot,
+            # then recreate the directory the session script uses.
+            "r /var/tmp/deskos-qa - - - -",
             "d /var/tmp/deskos-qa 1777 root root -",
             f"d {HOME} 0700 {USER} {USER} -",
             f"d {HOME}/.config 0755 {USER} {USER} -",
@@ -2702,7 +2715,7 @@ def main():
                                            browser_url, locks=[l["key"] for l in locks], join=join,
                                            gdm_user=gdm_user, gdm_login=a.gdm_login,
                                            font_families=[f["family"] for f in plan_font_families(plan)],
-                                           network_profiles=plan_network_profiles(plan))),
+                                           network_profiles=plan_network_profiles(plan), offline=a.offline)),
         until_serial=MARK_END, guest_powers_off=True, network=not a.offline,
         keys_on_marker=(
             [(GDM_READY_MARKER, [gdm_user, a.gdm_password])] if a.gdm_login
