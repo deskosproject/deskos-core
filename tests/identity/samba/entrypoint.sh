@@ -29,4 +29,8 @@ if [ ! -f /var/lib/samba/private/krb5.conf ]; then
 fi
 
 echo "samba: starting"
-exec samba --foreground --no-process-group
+# Diagnostic branch only: the KDC's authorization-data rejection
+# ("HANDLE_AUTHDATA") is what the trust check sees, and at the default level it
+# leaves nothing in the log. Level 3 logs the KDC auth decision; stdout so the
+# evidence step captures it with `podman logs`.
+exec samba --foreground --no-process-group --debuglevel=3 --debug-stdout
