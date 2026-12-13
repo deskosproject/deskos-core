@@ -333,6 +333,11 @@ jobs:
           # samba-tool processes wrote them; testparm names the effective level.
           sudo podman exec deskos-ad sh -c 'for f in /var/log/samba/log.*; do echo "== $f"; tail -300 "$f"; done' > evidence/samba-logs.txt 2>&1 || true
           sudo podman exec deskos-ad testparm -s > evidence/smb-conf.txt 2>&1 || true
+          # The rejection is the IPA (MIT) KDC's handle_authdata, not the Samba
+          # DC's: it needs the PAC/SID mapping for the AD principal. Its log
+          # goes to a file, so `podman logs` never carried it.
+          sudo podman exec deskos-freeipa sh -c 'for f in /var/log/krb5kdc.log /var/log/krb5lib.log; do echo "== $f"; tail -300 "$f"; done' > evidence/ipa-kdc.log 2>&1 || true
+          sudo podman exec deskos-freeipa sh -c 'tail -120 /var/log/sssd/sssd_*.log' > evidence/ipa-sssd.log 2>&1 || true
           sudo chown -R "$(id -u):$(id -g)" evidence 2>/dev/null || true
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
