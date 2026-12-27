@@ -611,6 +611,7 @@ hunspell-en-GB
 hunspell-en-US
 hunspell-filesystem
 hwdata
+hwinfo-libs
 hyperv-daemons
 hyperv-daemons-license
 hypervfcopyd
@@ -680,6 +681,7 @@ jq
 json-c
 json-glib
 julietaula-montserrat-fonts
+jxrlib
 kasumi-common
 kasumi-unicode
 kbd
@@ -1138,6 +1140,7 @@ libwpd
 libwpg
 libwps
 libwsman1
+libx86emu
 libxcb
 libxcrypt
 libxcvt
@@ -1344,7 +1347,6 @@ pcsc-lite
 pcsc-lite-ccid
 pcsc-lite-libs
 pdfio
-perl-AutoLoader
 perl-B
 perl-Carp
 perl-Class-Struct

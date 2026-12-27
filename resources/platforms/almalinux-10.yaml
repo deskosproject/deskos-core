@@ -23,7 +23,7 @@ spec:
     # tests/supply-chain/exceptions-almalinux-10.json.
     digest: sha256:1006130a05d9cee08e07d25bebeacdd708d1f94281f09f7a1211436fe520cfcf
   # ADR 0028: the installed package set the group must resolve to. Measured on
-  # this base digest by the first publish leg.
+  # this base digest: the group transaction resolves to the same 1315 names.
   packageManifest: manifests/almalinux-10.txt
   distribution:
     # AlmaLinux's archive is freely redistributable and needs no subscription.
