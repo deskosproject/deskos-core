@@ -52,7 +52,7 @@
     {
       "id": "GO-2026-6612",
       "kind": "accepted-risk-upstream-binary",
-      "reason": "Accepted by the owner on 2026-10-17; re-reviewed on 2026-12-27 against the unchanged CentOS Stream 10 base 0df2ed8f (2026-11-13). Not a false positive: the vulnerable Go module and stdlib are compiled into binaries the base installs (podman, skopeo, toolbox, yggd, rhc), and DeskOS neither builds nor patches them. Upstream fixes the module in golang.org/x/net 0.60.0 and the stdlib in Go 1.26.9 and 1.27.2; the pinned base still carries the vulnerable builds, so the fix is the distribution's rebuild in a later base. Matches re-read from the 2026-12-27 base scan; the acceptance stands. Review date extended to 2027-01-31 for the next monthly re-check.",
+      "reason": "Accepted by the owner on 2026-10-17; re-reviewed on 2026-12-27 against the final CentOS Stream 10 image built from base 0df2ed8f (2026-11-13). Not a false positive: the vulnerable Go module and stdlib are compiled into binaries the image installs (podman, skopeo, toolbox, yggd, rhc, ipp-usb), and DeskOS neither builds nor patches them. The ipp-usb match is the stdlib go1.26.7 at /usr/sbin/ipp-usb, installed by the workstation group rather than the base; stream10 still serves ipp-usb 0.9.27-7.el10.4 as the newest build, so no fixed build exists. Upstream fixes the module in golang.org/x/net 0.60.0 and the stdlib in Go 1.26.9 and 1.27.2; the pinned base still carries the vulnerable builds, so the fix is the distribution's rebuild in a later base. Matches re-read from the 2026-12-27 final image scan; the acceptance stands. Review date extended to 2027-01-31 for the next monthly re-check.",
       "matches": [
         {
           "package": "golang.org/x/net",
@@ -173,6 +173,12 @@
           "type": "go-module",
           "version": "go1.26.7",
           "path": "/usr/libexec/rhc/rhc-server"
+        },
+        {
+          "package": "stdlib",
+          "type": "go-module",
+          "version": "go1.26.7",
+          "path": "/usr/sbin/ipp-usb"
         }
       ]
     },
