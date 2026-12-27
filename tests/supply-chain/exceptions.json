@@ -1,6 +1,6 @@
 {
   "owner": "rarguello",
-  "review": "2026-12-31",
+  "review": "2027-01-31",
   "base": {
     "image": "quay.io/centos-bootc/centos-bootc:stream10",
     "digest": "sha256:0df2ed8fd881b36b34f559c59eb5c4a51992f69b1ce05203307ce29ed1a76f87"
@@ -9,7 +9,7 @@
     {
       "id": "GO-2026-6604",
       "kind": "accepted-risk-upstream-binary",
-      "reason": "Accepted by the owner on 2026-10-17. Not a false positive: the vulnerable Go module and stdlib are compiled into binaries the base installs (podman, skopeo, toolbox, ipp-usb), and DeskOS neither builds nor patches them, so the fix is the distribution's rebuild. A newer base was checked first: the current CentOS Stream 10 base still carries them, so the rebuild has not happened yet. This record makes the acceptance explicit and expires on the review date below. Matches re-read from the 2026-11-13 base scan on 2026-11-24; the acceptance stands.",
+      "reason": "Accepted by the owner on 2026-10-17; re-reviewed on 2026-12-27 against the unchanged CentOS Stream 10 base 0df2ed8f (2026-11-13). Not a false positive: the vulnerable Go stdlib is compiled into binaries the base installs (podman, toolbox, yggdrasil-worker-package-manager), and DeskOS neither builds nor patches them. Upstream fixes it in Go 1.26.9 and 1.27.2; the pinned base still carries go1.25.7 and go1.26.7, and DeskOS cannot rebuild these binaries, so the fix is the distribution's rebuild in a later base. Matches re-read from the 2026-12-27 base scan; the acceptance stands. Review date extended to 2027-01-31 for the next monthly re-check.",
       "matches": [
         {
           "package": "stdlib",
@@ -52,7 +52,7 @@
     {
       "id": "GO-2026-6612",
       "kind": "accepted-risk-upstream-binary",
-      "reason": "Accepted by the owner on 2026-10-17. Not a false positive: the vulnerable Go module and stdlib are compiled into binaries the base installs (podman, skopeo, toolbox, ipp-usb), and DeskOS neither builds nor patches them, so the fix is the distribution's rebuild. A newer base was checked first: the current CentOS Stream 10 base still carries them, so the rebuild has not happened yet. This record makes the acceptance explicit and expires on the review date below. Matches re-read from the 2026-11-13 base scan on 2026-11-24; the acceptance stands.",
+      "reason": "Accepted by the owner on 2026-10-17; re-reviewed on 2026-12-27 against the unchanged CentOS Stream 10 base 0df2ed8f (2026-11-13). Not a false positive: the vulnerable Go module and stdlib are compiled into binaries the base installs (podman, skopeo, toolbox, yggd, rhc), and DeskOS neither builds nor patches them. Upstream fixes the module in golang.org/x/net 0.60.0 and the stdlib in Go 1.26.9 and 1.27.2; the pinned base still carries the vulnerable builds, so the fix is the distribution's rebuild in a later base. Matches re-read from the 2026-12-27 base scan; the acceptance stands. Review date extended to 2027-01-31 for the next monthly re-check.",
       "matches": [
         {
           "package": "golang.org/x/net",
@@ -173,19 +173,13 @@
           "type": "go-module",
           "version": "go1.26.7",
           "path": "/usr/libexec/rhc/rhc-server"
-        },
-        {
-          "package": "stdlib",
-          "type": "go-module",
-          "version": "go1.26.7",
-          "path": "/usr/sbin/ipp-usb"
         }
       ]
     },
     {
       "id": "CVE-2026-114406",
       "kind": "accepted-risk-upstream-package",
-      "reason": "Re-accepted by the owner on 2026-11-04 for the 2026-11-13 CentOS Stream 10 base. Red Hat's tracker for removing the compromised eMudhra roots (RHSB-2026-012) from ca-certificates. The base serves 2026.2.92_v9.0.319-100.3: its changelog removes emSign Root CA - C1 (100.0), AAA Certificate Services and emSign ECC Root CA - G3 (100.1), and emSign Root CS CA - G3 (100.2), and the extracted bundle has no eMudhra root. Grype still matches this CVE against 100.3 because its database has not caught up; this entry documents that false positive until it does. Scope: the system trust store. Browsers keep their own store, which the root programs already fixed. Drop this entry when a scan stops reporting the CVE. Matches re-read from the 2026-11-13 base scan on 2026-11-24; the acceptance stands.",
+      "reason": "Re-accepted by the owner on 2026-11-04 for the 2026-11-13 CentOS Stream 10 base; re-reviewed on 2026-12-27 against the same base 0df2ed8f. Red Hat's tracker for removing the compromised eMudhra roots (RHSB-2026-012) from ca-certificates. The base serves 2026.2.92_v9.0.319-100.3.el10: its changelog removes emSign Root CA - C1 (100.0), AAA Certificate Services and emSign ECC Root CA - G3 (100.1), and emSign Root CS CA - G3 (100.2), and the extracted tls-ca-bundle.pem has no eMudhra entry. The stream10 repositories still serve 100.3.el10 as the newest build. Grype with the 2026-12-27 database still matches this CVE against 100.3, so this entry documents that false positive until it does. Scope: the system trust store. Browsers keep their own store, which the root programs already fixed. Drop this entry when a scan stops reporting the CVE. Review date extended to 2027-01-31; the database still lags the fix.",
       "matches": [
         {
           "package": "ca-certificates",
@@ -196,131 +190,9 @@
       ]
     },
     {
-      "id": "CVE-2026-91949",
-      "kind": "accepted-risk-upstream-package",
-      "reason": "Accepted by the owner on 2026-11-24 for the 2026-11-13 CentOS Stream 10 base. freerdp-libs and libwinpr 3.32.2-1.el10 are the newest the CentOS Stream 10 repositories serve, and DeskOS neither builds nor patches them: the fix is the distribution's rebuild. Re-check on the review date below and drop the entry once the rebuild lands.",
-      "matches": [
-        {
-          "package": "freerdp-libs",
-          "type": "rpm",
-          "version": "2:3.32.2-1.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "libwinpr",
-          "type": "rpm",
-          "version": "2:3.32.2-1.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        }
-      ]
-    },
-    {
-      "id": "CVE-2026-143150",
-      "kind": "accepted-risk-upstream-package",
-      "reason": "Accepted by the owner on 2026-12-06 for the CentOS Stream 10 base the stream10 tag serves (0df2ed8f; consecutive 2026-12-06 builds on the same base digest carried kernel 6.12.0-284.el10 and 6.12.0-289.el10 because the stream10 mirrors served both, so both versions are approved). Red Hat rates it Critical: a use-after-free in TCP Fast Open accept processing that a remote unauthenticated attacker can race into memory corruption or a denial of service. There is no fixed release (affected_release is empty; published 2026-12-03), the kernel is the distribution's, and DeskOS neither builds nor patches it. Red Hat's statement records that TCP Fast Open is not active in RHEL unless it is enabled, which bounds the exposure. Re-check on the review date below and drop the entry once stream10 carries a fixed kernel.",
-      "matches": [
-        {
-          "package": "kernel",
-          "type": "rpm",
-          "version": "6.12.0-284.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "kernel-core",
-          "type": "rpm",
-          "version": "6.12.0-284.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "kernel-modules",
-          "type": "rpm",
-          "version": "6.12.0-284.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "kernel-modules-core",
-          "type": "rpm",
-          "version": "6.12.0-284.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "kernel-modules-extra",
-          "type": "rpm",
-          "version": "6.12.0-284.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "kernel-tools",
-          "type": "rpm",
-          "version": "6.12.0-284.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "kernel-tools-libs",
-          "type": "rpm",
-          "version": "6.12.0-284.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "python3-perf",
-          "type": "rpm",
-          "version": "6.12.0-284.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "kernel",
-          "type": "rpm",
-          "version": "6.12.0-289.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "kernel-core",
-          "type": "rpm",
-          "version": "6.12.0-289.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "kernel-modules",
-          "type": "rpm",
-          "version": "6.12.0-289.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "kernel-modules-core",
-          "type": "rpm",
-          "version": "6.12.0-289.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "kernel-modules-extra",
-          "type": "rpm",
-          "version": "6.12.0-289.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "kernel-tools",
-          "type": "rpm",
-          "version": "6.12.0-289.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "kernel-tools-libs",
-          "type": "rpm",
-          "version": "6.12.0-289.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        },
-        {
-          "package": "python3-perf",
-          "type": "rpm",
-          "version": "6.12.0-289.el10",
-          "path": "/usr/share/rpm/rpmdb.sqlite"
-        }
-      ]
-    },
-    {
       "id": "CVE-2026-144304",
       "kind": "accepted-risk-upstream-package",
-      "reason": "Accepted by the owner on 2026-12-12 for the CentOS Stream 10 base the stream10 tag serves. Red Hat rates it Critical: the certifi CA bundle vendored by python3-pip-wheel still trusts eMudhra intermediates, the same distrust class already accepted in CVE-2026-114406 for ca-certificates. stream10 serves python3-pip-wheel 23.3.2-11.el10 as the newest build; DeskOS neither builds nor patches pip, so the fix is the distribution's rebuild. Re-check on the review date and drop the entry when a rebuilt wheel lands.",
+      "reason": "Accepted by the owner on 2026-12-12 for the CentOS Stream 10 base the stream10 tag serves (0df2ed8f); re-reviewed on 2026-12-27 against the same base. Red Hat rates it Critical: the certifi CA bundle vendored by python3-pip-wheel still trusts eMudhra intermediates, the same distrust class already accepted in CVE-2026-114406 for ca-certificates. stream10 serves python3-pip-wheel 23.3.2-11.el10 as the newest build and the base carries the same version; DeskOS neither builds nor patches pip, so the fix is the distribution's rebuild. Review date extended to 2027-01-31; drop the entry when a rebuilt wheel lands.",
       "matches": [
         {
           "package": "python3-pip-wheel",

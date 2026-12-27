@@ -1,6 +1,6 @@
 {
   "owner": "rarguello",
-  "review": "2026-12-31",
+  "review": "2027-01-31",
   "base": {
     "image": "quay.io/deskos/fedora-silverblue:45",
     "digest": "sha256:97713afcd2fe077d90837f16736cd147dabf4e399b5a9dddbbfab1c054ffacb7"
@@ -9,7 +9,7 @@
     {
       "id": "GHSA-8g5g-8vmr-9782",
       "kind": "accepted-risk-upstream-package",
-      "reason": "Re-accepted by the owner on 2026-11-24 for the 2026-11-24 Fedora 45 base. Not a false positive: python3-pillow 12.3.0-7.fc45 is the Fedora Silverblue base image's own package (hplip requires it), and DeskOS neither builds nor patches it, so the fix is Fedora's rebuild. Checked first: the pinned compose's fedora and updates repositories still serve 12.3.0-7.fc45 as the newest python3-pillow, so no fixed build exists yet. This record makes the acceptance explicit and expires on the review date below.",
+      "reason": "Accepted by the owner on 2026-11-24 for the 2026-11-24 Fedora 45 base; re-reviewed on 2026-12-27 against the 45.20261227.0 base (97713afc). Not a false positive: python3-pillow 12.3.0-8.fc45 is the Fedora Silverblue base image's own package (hplip requires it), and DeskOS neither builds nor patches it, so the fix is Fedora's rebuild. Upstream fixes it in Pillow 13.0.0; the pinned compose's fedora and updates repositories still serve python3-pillow 12.3.0-8.fc45 as the newest build, so no fixed build exists yet. The matches are the exact paths and version from the new base scan. Review date extended to 2027-01-31 for the next monthly re-check.",
       "matches": [
         {
           "package": "pillow",
@@ -28,7 +28,7 @@
     {
       "id": "GHSA-v9pv-5gc8-w2m6",
       "kind": "accepted-risk-upstream-package",
-      "reason": "Re-accepted by the owner on 2026-11-24 for the 2026-11-24 Fedora 45 base. Not a false positive: python3-pillow 12.3.0-7.fc45 is the Fedora Silverblue base image's own package (hplip requires it), and DeskOS neither builds nor patches it, so the fix is Fedora's rebuild. Checked first: the pinned compose's fedora and updates repositories still serve 12.3.0-7.fc45 as the newest python3-pillow, so no fixed build exists yet. This record makes the acceptance explicit and expires on the review date below.",
+      "reason": "Accepted by the owner on 2026-11-24 for the 2026-11-24 Fedora 45 base; re-reviewed on 2026-12-27 against the 45.20261227.0 base (97713afc). Not a false positive: python3-pillow 12.3.0-8.fc45 is the Fedora Silverblue base image's own package (hplip requires it), and DeskOS neither builds nor patches it, so the fix is Fedora's rebuild. Upstream fixes it in Pillow 13.0.0; the pinned compose's fedora and updates repositories still serve python3-pillow 12.3.0-8.fc45 as the newest build, so no fixed build exists yet. The matches are the exact paths and version from the new base scan. Review date extended to 2027-01-31 for the next monthly re-check.",
       "matches": [
         {
           "package": "pillow",
@@ -47,7 +47,7 @@
     {
       "id": "CVE-2026-96639",
       "kind": "accepted-risk-upstream-package",
-      "reason": "Accepted by the owner on 2026-11-24 for the 2026-11-24 Fedora 45 base. Not a false positive: python3-pillow 12.3.0-7.fc45 is the Fedora Silverblue base image's own package (hplip requires it), and DeskOS neither builds nor patches it, so the fix is Fedora's rebuild. Checked first: the pinned compose's fedora and updates repositories still serve 12.3.0-7.fc45 as the newest python3-pillow, so no fixed build exists yet. This record makes the acceptance explicit and expires on the review date below.",
+      "reason": "Accepted by the owner on 2026-11-24 for the 2026-11-24 Fedora 45 base; re-reviewed on 2026-12-27 against the 45.20261227.0 base (97713afc). Not a false positive: python3-pillow 12.3.0-8.fc45 is the Fedora Silverblue base image's own package (hplip requires it), and DeskOS neither builds nor patches it, so the fix is Fedora's rebuild. Upstream fixes it in Pillow 13.0.0; the pinned compose's fedora and updates repositories still serve python3-pillow 12.3.0-8.fc45 as the newest build, so no fixed build exists yet. The matches are the exact paths and version from the new base scan. Review date extended to 2027-01-31 for the next monthly re-check.",
       "matches": [
         {
           "package": "pillow",
@@ -66,26 +66,7 @@
     {
       "id": "CVE-2026-112403",
       "kind": "accepted-risk-upstream-package",
-      "reason": "Accepted by the owner on 2026-11-24 for the 2026-11-24 Fedora 45 base. Not a false positive: python3-pillow 12.3.0-7.fc45 is the Fedora Silverblue base image's own package (hplip requires it), and DeskOS neither builds nor patches it, so the fix is Fedora's rebuild. Checked first: the pinned compose's fedora and updates repositories still serve 12.3.0-7.fc45 as the newest python3-pillow, so no fixed build exists yet. This record makes the acceptance explicit and expires on the review date below.",
-      "matches": [
-        {
-          "package": "pillow",
-          "type": "python",
-          "version": "12.3.0",
-          "path": "/usr/lib64/python3.15/site-packages/pillow-12.3.0.dist-info/METADATA"
-        },
-        {
-          "package": "pillow",
-          "type": "python",
-          "version": "12.3.0",
-          "path": "/usr/lib64/python3.15/site-packages/pillow-12.3.0.dist-info/top_level.txt"
-        }
-      ]
-    },
-    {
-      "id": "CVE-2026-112902",
-      "kind": "accepted-risk-upstream-package",
-      "reason": "Accepted by the owner on 2026-11-24 for the 2026-11-24 Fedora 45 base. Not a false positive: python3-pillow 12.3.0-7.fc45 is the Fedora Silverblue base image's own package (hplip requires it), and DeskOS neither builds nor patches it, so the fix is Fedora's rebuild. Checked first: the pinned compose's fedora and updates repositories still serve 12.3.0-7.fc45 as the newest python3-pillow, so no fixed build exists yet. This record makes the acceptance explicit and expires on the review date below.",
+      "reason": "Accepted by the owner on 2026-11-24 for the 2026-11-24 Fedora 45 base; re-reviewed on 2026-12-27 against the 45.20261227.0 base (97713afc). Not a false positive: python3-pillow 12.3.0-8.fc45 is the Fedora Silverblue base image's own package (hplip requires it), and DeskOS neither builds nor patches it, so the fix is Fedora's rebuild. Upstream fixes it in Pillow 13.0.0; the pinned compose's fedora and updates repositories still serve python3-pillow 12.3.0-8.fc45 as the newest build, so no fixed build exists yet. The matches are the exact paths and version from the new base scan. Review date extended to 2027-01-31 for the next monthly re-check.",
       "matches": [
         {
           "package": "pillow",
@@ -104,7 +85,7 @@
     {
       "id": "GHSA-6q48-6c7w-9gw2",
       "kind": "accepted-risk-upstream-package",
-      "reason": "Re-accepted by the owner on 2026-11-24 for the 2026-11-24 Fedora 45 base. Not a false positive: python3-certifi 2026.01.04-3.fc45 is the Fedora Silverblue base image's own package, and DeskOS neither builds nor patches it, so the fix is Fedora's rebuild. Checked first: the pinned compose's repositories still serve 2026.01.04-3.fc45 as the newest python3-certifi. This record makes the acceptance explicit and expires on the review date below.",
+      "reason": "Re-accepted by the owner on 2026-11-24 for the 2026-11-24 Fedora 45 base; re-reviewed on 2026-12-27 against the 45.20261227.0 base (97713afc). Not a false positive: python3-certifi 2026.01.04-3.fc45 is the Fedora Silverblue base image's own package, and DeskOS neither builds nor patches it, so the fix is Fedora's rebuild. Upstream fixes it in certifi 2026.10.18; the pinned compose's repositories still serve python3-certifi 2026.01.04-3.fc45 as the newest build, so no fixed build exists yet. The matches are the exact paths and version from the new base scan. Review date extended to 2027-01-31 for the next monthly re-check.",
       "matches": [
         {
           "package": "certifi",
