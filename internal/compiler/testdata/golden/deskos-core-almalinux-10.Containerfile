@@ -3,7 +3,7 @@
 # Workstation: deskos-core-almalinux-10
 # Platform:    almalinux-10 (AlmaLinux 10)
 
-FROM quay.io/almalinuxorg/almalinux-bootc:10@sha256:4dc39c960011c1c0164d6c5fe018c2f2617004d5ac48527cb13894f8c6b76180
+FROM quay.io/almalinuxorg/almalinux-bootc:10@sha256:1006130a05d9cee08e07d25bebeacdd708d1f94281f09f7a1211436fe520cfcf
 
 # Package groups
 RUN --mount=type=tmpfs,target=/var/lib/rhsm \
