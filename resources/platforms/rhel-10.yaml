@@ -10,10 +10,9 @@ spec:
   packageManager: rpm
   bootc:
     image: registry.redhat.io/rhel10/rhel-bootc:10.3
-    # x86_64 manifest, created 2026-12-10. The previous pin (2026-12-03)
-    # carried kernel 6.12.0-264.22.1.el10_3. The scan of the build is what
-    # proves which kernel this one carries, not this comment.
-    digest: sha256:48666c59562e1725f3962daf3df9737a5f179e62132cce2543da8e91056e79bf
+    # x86_64 manifest, created 2026-12-24. Kernel 6.12.0-264.29.1.el10_3
+    # measured by the factory probe.
+    digest: sha256:3cb313b83c6a9dc4dd52b3d1e8b14f7c21c883be11b2aec2a516f4a7224ebcd9
   distribution:
     # rhel-bootc and images derived from it are covered by the RHEL EULA and
     # must not be publicly redistributed.

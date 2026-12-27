@@ -1,83 +1,16 @@
 {
   "owner": "rarguello",
-  "review": "2026-12-31",
+  "review": "2027-01-31",
   "base": {
     "image": "quay.io/almalinuxorg/almalinux-bootc:10",
-    "digest": "sha256:4dc39c960011c1c0164d6c5fe018c2f2617004d5ac48527cb13894f8c6b76180"
+    "digest": "sha256:1006130a05d9cee08e07d25bebeacdd708d1f94281f09f7a1211436fe520cfcf"
   },
   "exceptions": [
     {
-      "id": "GHSA-p77j-4mvh-x3m3",
-      "kind": "accepted-risk-upstream-binary",
-      "reason": "Accepted by the owner on 2026-11-01. Not a false positive: the vulnerable Go module is compiled into binaries the base installs (podman), and DeskOS neither builds nor patches them, so the fix is the distribution's rebuild. The 2026-10-31 base still carries it. This record makes the acceptance explicit and expires on the review date below.",
-      "matches": [
-        {
-          "package": "google.golang.org/grpc",
-          "type": "go-module",
-          "version": "v1.72.2",
-          "path": "/sysroot/ostree/repo/objects/49/41690828285b3f41c1120cb03d5e6ad87bddcdfea83b96271341f06884f7d3.file"
-        },
-        {
-          "package": "google.golang.org/grpc",
-          "type": "go-module",
-          "version": "v1.72.2",
-          "path": "/usr/bin/podman"
-        }
-      ]
-    },
-    {
       "id": "GO-2026-6612",
       "kind": "accepted-risk-upstream-binary",
-      "reason": "Accepted by the owner on 2026-11-01. Not a false positive: the vulnerable Go module and stdlib are compiled into binaries the base installs (podman, skopeo, toolbox), and DeskOS neither builds nor patches them, so the fix is the distribution's rebuild. The 2026-10-31 base still carries them. This record makes the acceptance explicit and expires on the review date below.",
+      "reason": "Accepted by the owner on 2026-11-01; re-reviewed on 2026-12-27 against the AlmaLinux 10 10.3.20261224.0 base (1006130a). Not a false positive: the vulnerable Go stdlib is compiled into /usr/bin/toolbox (go1.26.1) that the base installs, and DeskOS neither builds nor patches it. Upstream fixes it in Go 1.26.9; the AlmaLinux repositories still serve toolbox 0.3-3.el10 as the newest build, so the fix is the distribution's rebuild. The two matches are the exact paths and version from the new base scan. Review date extended to 2027-01-31 for the next monthly re-check.",
       "matches": [
-        {
-          "package": "golang.org/x/net",
-          "type": "go-module",
-          "version": "v0.48.0",
-          "path": "/sysroot/ostree/repo/objects/27/fe15f5ea684daf8845d014beaaa547a8888c54c29ec3a7fae66e10b624f499.file"
-        },
-        {
-          "package": "golang.org/x/net",
-          "type": "go-module",
-          "version": "v0.48.0",
-          "path": "/usr/bin/skopeo"
-        },
-        {
-          "package": "golang.org/x/net",
-          "type": "go-module",
-          "version": "v0.56.0",
-          "path": "/sysroot/ostree/repo/objects/49/41690828285b3f41c1120cb03d5e6ad87bddcdfea83b96271341f06884f7d3.file"
-        },
-        {
-          "package": "golang.org/x/net",
-          "type": "go-module",
-          "version": "v0.56.0",
-          "path": "/usr/bin/podman"
-        },
-        {
-          "package": "stdlib",
-          "type": "go-module",
-          "version": "go1.26.2",
-          "path": "/sysroot/ostree/repo/objects/c0/43f749efb4095b583643fc142e955625792df072d9905e6777d8764c5b7ef4.file"
-        },
-        {
-          "package": "stdlib",
-          "type": "go-module",
-          "version": "go1.26.2",
-          "path": "/usr/bin/toolbox"
-        },
-        {
-          "package": "golang.org/x/net",
-          "type": "go-module",
-          "version": "v0.59.0",
-          "path": "/sysroot/ostree/repo/objects/6f/8161cab3f07327ff9e998947f1c396b257b5018f5b08d8df2ea487b7879a5d.file"
-        },
-        {
-          "package": "golang.org/x/net",
-          "type": "go-module",
-          "version": "v0.59.0",
-          "path": "/usr/bin/podman"
-        },
         {
           "package": "stdlib",
           "type": "go-module",
@@ -93,77 +26,9 @@
       ]
     },
     {
-      "id": "GO-2026-6770",
-      "kind": "accepted-risk-upstream-binary",
-      "reason": "Accepted by the owner on 2026-11-01. Not a false positive: podman's Go module is compiled into the base's podman binaries, and DeskOS neither builds nor patches the vendor's binary, so the fix is the distribution's rebuild. The 2026-10-31 base still carries it. This record makes the acceptance explicit and expires on the review date below.",
-      "matches": [
-        {
-          "package": "github.com/containers/podman/v5",
-          "type": "go-module",
-          "version": "v5.0.0-20261022202640-2ac951d7cee0+dirty",
-          "path": "/sysroot/ostree/repo/objects/77/82e24621c2d2e91fb33ad4bb5b97c252b57efe858ffb87307718eab6e32712.file"
-        },
-        {
-          "package": "github.com/containers/podman/v5",
-          "type": "go-module",
-          "version": "v5.0.0-20261022202640-2ac951d7cee0+dirty",
-          "path": "/sysroot/ostree/repo/objects/ef/5e6f8a471c7ff0a44e1005ae3097d23c2004897cae4bfe87faa5b9d19ce4f9.file"
-        },
-        {
-          "package": "github.com/containers/podman/v5",
-          "type": "go-module",
-          "version": "v5.0.0-20261022202640-2ac951d7cee0+dirty",
-          "path": "/sysroot/ostree/repo/objects/f6/a30b5a92fe21f3923d131ab8aa8d6b64c7f01ee31e6d8293aaf6d205cfef7f.file"
-        },
-        {
-          "package": "github.com/containers/podman/v5",
-          "type": "go-module",
-          "version": "v5.0.0-20261102064944-2da290ab6b9a+dirty",
-          "path": "/sysroot/ostree/repo/objects/9d/e60942f54db53a6af85bb0b76437638ae1be3b24a693d80255f68cadc3ddee.file"
-        },
-        {
-          "package": "github.com/containers/podman/v5",
-          "type": "go-module",
-          "version": "v5.0.0-20261102064944-2da290ab6b9a+dirty",
-          "path": "/sysroot/ostree/repo/objects/49/41690828285b3f41c1120cb03d5e6ad87bddcdfea83b96271341f06884f7d3.file"
-        },
-        {
-          "package": "github.com/containers/podman/v5",
-          "type": "go-module",
-          "version": "v5.0.0-20261102064944-2da290ab6b9a+dirty",
-          "path": "/sysroot/ostree/repo/objects/84/ad15cba42d767cbab08fa8db72d569596c0e3b3e93e06a942b4ea88126bbd1.file"
-        }
-      ]
-    },
-    {
-      "id": "GHSA-2cvf-wqm6-wr9g",
-      "kind": "accepted-risk-upstream-binary",
-      "reason": "Accepted by the owner on 2026-11-05 for the AlmaLinux 10 base 5ef1b06e. Not a false positive: the vulnerable Go module is compiled into the podman the base installs, AlmaLinux publishes no fixed build for it, and DeskOS neither builds nor patches it. The fix is the distribution's rebuild in a later base. The matches are the exact paths and version from the rebuilt image. This record makes the acceptance explicit and expires on the review date below.",
-      "matches": [
-        {
-          "package": "github.com/containers/podman/v5",
-          "type": "go-module",
-          "version": "v5.0.0-20261102064944-2da290ab6b9a+dirty",
-          "path": "/sysroot/ostree/repo/objects/49/41690828285b3f41c1120cb03d5e6ad87bddcdfea83b96271341f06884f7d3.file"
-        },
-        {
-          "package": "github.com/containers/podman/v5",
-          "type": "go-module",
-          "version": "v5.0.0-20261102064944-2da290ab6b9a+dirty",
-          "path": "/sysroot/ostree/repo/objects/84/ad15cba42d767cbab08fa8db72d569596c0e3b3e93e06a942b4ea88126bbd1.file"
-        },
-        {
-          "package": "github.com/containers/podman/v5",
-          "type": "go-module",
-          "version": "v5.0.0-20261102064944-2da290ab6b9a+dirty",
-          "path": "/sysroot/ostree/repo/objects/9d/e60942f54db53a6af85bb0b76437638ae1be3b24a693d80255f68cadc3ddee.file"
-        }
-      ]
-    },
-    {
       "id": "CVE-2026-144304",
       "kind": "accepted-risk-upstream-package",
-      "reason": "Accepted by the owner on 2026-12-12 for the AlmaLinux 10 base 10.3.20261212.0. Red Hat rates it Critical: the certifi CA bundle vendored by python3-pip-wheel still trusts eMudhra intermediates, the same distrust class already accepted for ca-certificates in CVE-2026-114406. AlmaLinux serves python3-pip-wheel 23.3.2-11.el10_2 as the newest build; DeskOS neither builds nor patches pip. Re-check on the review date and drop the entry when a rebuilt wheel lands.",
+      "reason": "Accepted by the owner on 2026-12-12 for the AlmaLinux 10 base 10.3.20261212.0; re-reviewed on 2026-12-27 against the 10.3.20261224.0 base (1006130a). Red Hat rates it Critical: the certifi CA bundle vendored by python3-pip-wheel still trusts eMudhra intermediates, the same distrust class already accepted for ca-certificates in CVE-2026-114406. The new base still ships python3-pip-wheel 23.3.2-11.el10_2, and the AlmaLinux repositories still serve 23.3.2-11.el10_2 as the newest build; DeskOS neither builds nor patches pip. Review date extended to 2027-01-31; drop the entry when a rebuilt wheel lands.",
       "matches": [
         {
           "package": "python3-pip-wheel",
