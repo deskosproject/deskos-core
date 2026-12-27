@@ -14,7 +14,7 @@
         },
         {
           "name": "deskos:baseImage",
-          "value": "registry.redhat.io/rhel10/rhel-bootc:10.3@sha256:48666c59562e1725f3962daf3df9737a5f179e62132cce2543da8e91056e79bf"
+          "value": "registry.redhat.io/rhel10/rhel-bootc:10.3@sha256:3cb313b83c6a9dc4dd52b3d1e8b14f7c21c883be11b2aec2a516f4a7224ebcd9"
         }
       ]
     }
@@ -84,11 +84,11 @@
     {
       "type": "operating-system",
       "name": "registry.redhat.io/rhel10/rhel-bootc:10.3",
-      "version": "sha256:48666c59562e1725f3962daf3df9737a5f179e62132cce2543da8e91056e79bf",
+      "version": "sha256:3cb313b83c6a9dc4dd52b3d1e8b14f7c21c883be11b2aec2a516f4a7224ebcd9",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "48666c59562e1725f3962daf3df9737a5f179e62132cce2543da8e91056e79bf"
+          "content": "3cb313b83c6a9dc4dd52b3d1e8b14f7c21c883be11b2aec2a516f4a7224ebcd9"
         }
       ]
     }
