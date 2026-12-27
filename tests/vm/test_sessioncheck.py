@@ -341,6 +341,67 @@ class TmpfilesTest(unittest.TestCase):
                         sc.TMPFILES_ARG_MAX)
         self.assertLess(len(sc.REPORT_SESSION.encode()), sc.TMPFILES_ARG_MAX)
 
+    def _run_flatpak_wait(self, offline=False, active=2):
+        lines = sc.session_probe().splitlines()
+        start = next(i for i, l in enumerate(lines) if "OFFLINE" in l)
+        end = next(i for i, l in enumerate(lines) if l.startswith('echo "flatpak_apps='))
+        fragment = "\n".join(lines[start:end + 1])
+        with tempfile.TemporaryDirectory() as d:
+            calls = os.path.join(d, "calls")
+            count = os.path.join(d, "count")
+            with open(count, "w") as f:
+                f.write("0")
+            fake = {
+                "systemctl": (
+                    "#!/bin/bash\n"
+                    f"n=$(cat {count}); n=$((n+1)); echo $n > {count}\n"
+                    f"echo systemctl >> {calls}\n"
+                    f"if [ $n -le {active} ]; then echo active; else echo inactive; fi\n"
+                ),
+                "sleep": (
+                    "#!/bin/bash\n"
+                    f"echo sleep >> {calls}\n"
+                ),
+                "flatpak": (
+                    "#!/bin/bash\n"
+                    f"echo flatpak >> {calls}\n"
+                    'echo org.example.App\n'
+                ),
+            }
+            for name, body in fake.items():
+                p = os.path.join(d, name)
+                with open(p, "w") as f:
+                    f.write(body)
+                os.chmod(p, 0o755)
+            env = dict(os.environ)
+            env["PATH"] = d + os.pathsep + env.get("PATH", "")
+            if offline:
+                env["OFFLINE"] = "1"
+            else:
+                env.pop("OFFLINE", None)
+            result = subprocess.run(
+                ["bash", "-c", fragment], text=True, capture_output=True, env=env
+            )
+            with open(calls) as f:
+                log = f.read().splitlines()
+        return result, log
+
+    def test_the_flatpak_wait_polls_online_and_skips_offline(self):
+        result, log = self._run_flatpak_wait(offline=False, active=2)
+        self.assertEqual(result.stderr, "")
+        self.assertIn("flatpak_apps=org.example.App", result.stdout)
+        self.assertEqual(log.count("sleep"), 2)
+        self.assertEqual(log.count("systemctl"), 3)
+        self.assertEqual(log.count("flatpak"), 1)
+
+    def test_the_flatpak_wait_reads_the_list_without_polling_offline(self):
+        result, log = self._run_flatpak_wait(offline=True, active=2)
+        self.assertEqual(result.stderr, "")
+        self.assertIn("flatpak_apps=org.example.App", result.stdout)
+        self.assertEqual(log.count("sleep"), 0)
+        self.assertEqual(log.count("systemctl"), 0)
+        self.assertEqual(log.count("flatpak"), 1)
+
     def test_the_browser_fixture_serves_the_marker(self):
         server, url = sc.browser_fixture()
         # 10.0.2.2 is the guest's name for the host under QEMU's user network;
