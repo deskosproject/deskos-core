@@ -101,18 +101,20 @@ Everything else stays byte for byte.
 
 ## The weekly workflow
 
-`track.yml` runs weekly, or on dispatch: it builds the tool, runs
-`track --fresh --write --rules track.yaml resources`, regenerates the package
-manifests for moved platforms from the rendered Containerfile, updates only
-`base.digest` in each platform's exception record, regenerates the goldens, and
-opens or force-updates one pull request with the resources, manifests,
-exceptions and goldens. The body lists moved pins, manifest name diffs and
-`Prose to recheck`; a RHEL change adds `needs-entitled-confirmation`. Nothing is
-published and nothing is merged.
+`track.yml` runs weekly, or on dispatch. Its `prepare` job uses a read-only
+checkout: it builds the tool, runs `track --fresh --write --rules track.yaml
+resources`, regenerates moved package manifests by building a truncated rendered
+Containerfile in podman, updates only `base.digest` in each exception record,
+regenerates the goldens and uploads a patch and PR body. Its `publish` job runs
+only on `main` when there are changes and without `dry_run`: it applies the
+patch, rejects paths outside the track allowlist, commits only the bot identity
+and updates the fixed `track/pins` branch with a lease and one pull request. The
+body lists moved pins, manifest name diffs and `Prose to recheck`; a RHEL change
+adds `needs-entitled-confirmation`. Nothing is published and nothing is merged.
 
 Two things a reviewer should know:
 
-- the pull request is pushed with `RENOVATE_TOKEN` so its checks run; the token
-  cannot write `.github/workflows`, which the bump never changes;
+- the `publish` job alone carries `RENOVATE_TOKEN`; it authenticates git with
+  `gh auth setup-git` and the token cannot write `.github/workflows`;
 - if a candidate asset is missing or has no hash or digest, the pin is reported
   and left alone rather than moved on an assumption.

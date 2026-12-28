@@ -3,36 +3,35 @@ name: track
 # Weekly: resolve the checksum-pinned resources against upstream, move the ones
 # the curated list covers, and open or update one pull request with all changes.
 # A person reviews and merges; nothing is published from here.
-#
-# The pins live in resources, where Renovate cannot see them: a BinaryArtifact
-# and a GNOME extension source carry a URL, a version and a sha256, and moving
-# one is a decision, not a dependency bump.
 on:
   schedule:
     - cron: '17 5 * * 2'
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Run the bump and print the PR body without pushing or opening a pull request
+        description: Run prepare and print the PR body without pushing or opening a pull request
         type: boolean
         default: false
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: track
   cancel-in-progress: false
 
 jobs:
-  track:
+  prepare:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.changes.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          token: ${{ secrets.RENOVATE_TOKEN }}
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: go.mod
@@ -54,53 +53,197 @@ jobs:
 
       - name: Regenerate manifests, update exception base digests and build the PR body
         run: |
+          mkdir -p "$RUNNER_TEMP/track-artifact"
           python3 tools/track-bump.py prepare --root . \
             --deskosctl "$PWD/bin/deskosctl" --base-ref HEAD \
-            --body-out "$RUNNER_TEMP/body.md"
+            --track-output "$RUNNER_TEMP/track.out" \
+            --body-out "$RUNNER_TEMP/track-artifact/body.md"
 
       - name: Regenerate the goldens the new pins change
         run: go test ./internal/compiler -update
 
-      - name: Show the pull request body in a dry run
-        if: ${{ inputs.dry_run }}
-        run: cat "$RUNNER_TEMP/body.md"
-
-      - name: Open or update one pull request with a commit per resource
-        if: ${{ !inputs.dry_run }}
-        env:
-          GH_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
+      - name: Build the patch and verify changed paths
+        id: changes
         run: |
           set -euo pipefail
-          if git diff --quiet; then
+          git diff --binary HEAD > "$RUNNER_TEMP/track-artifact/track.patch"
+          while IFS= read -r f; do
+            case "$f" in
+              resources/platforms/*|internal/compiler/testdata/golden/*) ;;
+              tests/supply-chain/exceptions*.json) ;;
+              *) echo "::error::unexpected changed path $f"; exit 1 ;;
+            esac
+          done < <(git diff --name-only)
+          untracked="$(git ls-files --others --exclude-standard)"
+          if [ -n "$untracked" ]; then
+            echo "::error::untracked files are not supported: $untracked"
+            exit 1
+          fi
+          if [ -s "$RUNNER_TEMP/track-artifact/track.patch" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "no pin moved"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: track-bump
+          path: ${{ runner.temp }}/track-artifact
+          if-no-files-found: error
+
+      - name: Show the pull request body in a dry run
+        if: ${{ inputs.dry_run }}
+        run: cat "$RUNNER_TEMP/track-artifact/body.md"
+
+  publish:
+    needs: prepare
+    if: github.ref == 'refs/heads/main' && !inputs.dry_run && needs.prepare.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: track-bump
+          path: ${{ runner.temp }}/track-artifact
+
+      - name: Authenticate git with GH_TOKEN
+        run: gh auth setup-git
+
+      - name: Apply the patch and update the bot branch and pull request
+        env:
+          PR_TITLE: "chore(pins): track the checksum-pinned resources"
+        run: |
+          set -euo pipefail
+          patch="$RUNNER_TEMP/track-artifact/track.patch"
+          body="$RUNNER_TEMP/track-artifact/body.md"
+          branch="track/pins"
+          title="$PR_TITLE"
+          owner="${GITHUB_REPOSITORY%%/*}"
+          repo_name="${GITHUB_REPOSITORY#*/}"
+          if [ ! -s "$patch" ]; then
+            echo "no changes"
             exit 0
           fi
-          title="chore(pins): track the checksum-pinned resources"
+          mapfile -t paths < <(git apply --numstat "$patch" | awk -F '\t' '{print $3}')
+          for f in "${paths[@]}"; do
+            case "$f" in
+              resources/platforms/*|internal/compiler/testdata/golden/*) ;;
+              tests/supply-chain/exceptions*.json) ;;
+              *) echo "::error::path outside track allowlist: $f" >&2; exit 1 ;;
+            esac
+            case "$f" in
+              /*|*..*) echo "::error::unsafe path: $f" >&2; exit 1 ;;
+            esac
+          done
+          git apply --binary "$patch"
+          if git diff --quiet; then
+            echo "no changes after patch"
+            exit 0
+          fi
+          for f in $(git diff --name-only); do
+            case "$f" in
+              resources/platforms/*|internal/compiler/testdata/golden/*) ;;
+              tests/supply-chain/exceptions*.json) ;;
+              *) echo "::error::applied path outside track allowlist: $f" >&2; exit 1 ;;
+            esac
+          done
           git config user.name "deskos-track"
           git config user.email "track@deskos.org"
-          for f in $(git diff --name-only -- 'resources/*.yaml' 'resources/**/*.yaml'); do
-            git add "$f"
-            git commit -m "chore(pins): track $(basename "$f")"
+          for f in $(git diff --name-only | sort); do
+            case "$f" in
+              resources/platforms/manifests/*.txt) msg="chore(pins): update $(basename "$f")" ;;
+              tests/supply-chain/exceptions*.json) msg="chore(pins): update $(basename "$f")" ;;
+              resources/platforms/*.yaml) msg="chore(pins): track $(basename "$f")" ;;
+              internal/compiler/testdata/golden/*) continue ;;
+              *) echo "::error::unexpected path $f" >&2; exit 1 ;;
+            esac
+            git -c core.hooksPath=/dev/null add -- "$f"
+            git -c core.hooksPath=/dev/null commit -m "$msg" -- "$f"
           done
-          for f in $(git diff --name-only -- 'resources/platforms/manifests/*.txt' 'tests/supply-chain/exceptions*.json'); do
-            git add "$f"
-            git commit -m "chore(pins): update $(basename "$f")"
-          done
-          git add -A
-          git commit -m "test(compiler): regenerate goldens for the moved pins" || true
-          existing="$(gh pr list --state open --base main --limit 100 \
-            --json number,headRefName,title |
-            jq -r --arg title "$title" '.[] | select(.title == $title) | "\(.number) \(.headRefName)"' |
-            head -n 1)"
-          if [ -n "$existing" ]; then
-            number="${existing%% *}"
-            branch="${existing#* }"
-            git checkout -B "$branch"
-            git push --force -u origin "$branch"
-            gh pr edit "$number" --body-file "$RUNNER_TEMP/body.md"
+          golden="$(git diff --name-only -- 'internal/compiler/testdata/golden/*' | sort)"
+          if [ -n "$golden" ]; then
+            for f in $golden; do
+              git -c core.hooksPath=/dev/null add -- "$f"
+            done
+            if git diff --cached --quiet; then
+              echo "no staged golden changes"
+            else
+              git -c core.hooksPath=/dev/null commit -m "test(compiler): regenerate goldens for the moved pins"
+            fi
+          fi
+          if ! git diff --quiet || ! git diff --cached --quiet; then
+            echo "::error::uncommitted changes remain after patch"
+            exit 1
+          fi
+          main_sha="$(git rev-parse HEAD)"
+          remote_line="$(git ls-remote origin "refs/heads/$branch")"
+          remote_sha="$(printf '%s' "$remote_line" | awk '{print $1}')"
+          prs="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --limit 100 \
+            --json number,headRefName,baseRefName,headRepositoryOwner,headRepository,isCrossRepository |
+            jq -c --arg owner "$owner" --arg repo "$repo_name" --arg branch "$branch" \
+              '[.[] | select(.headRefName == $branch and .baseRefName == "main"
+                and .isCrossRepository == false
+                and .headRepositoryOwner.login == $owner
+                and .headRepository.name == $repo)]')"
+          pr_count="$(printf '%s' "$prs" | jq 'length')"
+          if [ "$pr_count" -gt 1 ]; then
+            echo "::error::multiple open track pull requests found"
+            exit 1
+          fi
+          pr_number=""
+          if [ "$pr_count" -eq 1 ]; then
+            pr_number="$(printf '%s' "$prs" | jq -r '.[0].number')"
+          fi
+          remote_ref=""
+          if [ -n "$remote_sha" ]; then
+            git fetch --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+            fetched_sha="$(git rev-parse "refs/remotes/origin/$branch")"
+            if [ "$fetched_sha" != "$remote_sha" ]; then
+              echo "::error::track/pins moved while it was being read"
+              exit 1
+            fi
+            remote_ref="refs/remotes/origin/$branch"
+            if [ -n "$pr_number" ]; then
+              for commit in $(git rev-list "$main_sha..$remote_sha"); do
+                author_name="$(git show -s --format=%an "$commit")"
+                author_email="$(git show -s --format=%ae "$commit")"
+                committer_name="$(git show -s --format=%cn "$commit")"
+                committer_email="$(git show -s --format=%ce "$commit")"
+                if [ "$author_name" != "deskos-track" ] || [ "$author_email" != "track@deskos.org" ] ||
+                   [ "$committer_name" != "deskos-track" ] || [ "$committer_email" != "track@deskos.org" ]; then
+                  echo "::error::refusing to overwrite track/pins with non-bot commit $commit"
+                  exit 1
+                fi
+              done
+            else
+              if ! git merge-base --is-ancestor "$remote_sha" "$main_sha"; then
+                echo "::error::track/pins exists without an open pull request and is not in main"
+                exit 1
+              fi
+            fi
+          elif [ -n "$pr_number" ]; then
+            echo "::error::open track pull request has no track/pins branch"
+            exit 1
+          fi
+          if [ -n "$pr_number" ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "${remote_ref}^{tree}")" ]; then
+            echo "proposed tree already matches track/pins"
+            gh pr edit "$pr_number" --body-file "$body"
+            exit 0
+          fi
+          if [ -n "$remote_sha" ]; then
+            git push --force-with-lease="$branch:$remote_sha" origin "HEAD:refs/heads/$branch"
           else
-            branch="track/pins"
-            git checkout -B "$branch"
-            git push --force -u origin "$branch"
-            gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+            git push --force-with-lease="$branch:" origin "HEAD:refs/heads/$branch"
+          fi
+          if [ -n "$pr_number" ]; then
+            gh pr edit "$pr_number" --body-file "$body"
+          else
+            gh pr create --base main --head "$branch" --title "$title" --body-file "$body"
           fi
