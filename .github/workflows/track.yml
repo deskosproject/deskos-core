@@ -35,7 +35,9 @@ jobs:
       - name: Move every pin a rule covers
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./bin/deskosctl track --fresh --write --rules track.yaml resources
+        run: |
+          set -o pipefail
+          ./bin/deskosctl track --fresh --write --rules track.yaml resources | tee "$RUNNER_TEMP/track.out"
 
       - name: Regenerate the goldens the new pins change
         # A moved pin changes the rendered plan, so the goldens move with it. This
@@ -64,9 +66,11 @@ jobs:
           git add -A
           git commit -m "test(compiler): regenerate goldens for the moved pins" || true
           git push -u origin "$branch"
-          gh pr create --base main --head "$branch" \
-            --title "chore(pins): track the checksum-pinned resources" \
-            --body "$(cat <<'EOF'
+          confirmation=""
+          if grep -q 'needs-entitled-confirmation' "$RUNNER_TEMP/track.out"; then
+            confirmation="$(grep 'needs-entitled-confirmation' "$RUNNER_TEMP/track.out")"
+          fi
+          body="$(cat <<'EOF'
           Resolved every checksum-pinned resource against upstream and moved the
           ones `track.yaml` covers. One commit per resource, then the goldens.
 
@@ -79,3 +83,19 @@ jobs:
           Opened by `track.yml`. It never publishes and never merges.
           EOF
           )"
+          if [ -n "$confirmation" ]; then
+            body="$body
+
+          ## Entitled confirmation
+
+          The RHEL base digest moved and is marked needs-entitled-confirmation:
+
+          \`\`\`
+          $confirmation
+          \`\`\`
+
+          A downstream organization's entitled build must confirm it before merge."
+          fi
+          gh pr create --base main --head "$branch" \
+            --title "chore(pins): track the checksum-pinned resources" \
+            --body "$body"

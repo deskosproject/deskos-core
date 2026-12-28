@@ -18,27 +18,44 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"go.yaml.in/yaml/v4"
 )
 
-// scalar is where a pinned value lives and how it was written, so a moved pin
-// can be put back without touching a comment, a blank line or a quote.
+// scalar is where a pinned value lives and how it was written.
 type scalar struct {
 	line  int
 	style yaml.Style
 }
 
-// Pin is one checksum-pinned upstream artifact: a mapping that carries a
-// version, a URL and a sha256. That is what a BinaryArtifact and a GNOME
-// extension source have in common, and it is the shape this tool looks for.
+type fileLine struct {
+	body string
+	eol  string
+}
+
+// PinKind tells a checksum-pinned artifact from a Platform image pin.
+type PinKind int
+
+const (
+	// ArtifactPin is a BinaryArtifact or GNOME extension source.
+	ArtifactPin PinKind = iota
+	// ImagePin is a Platform spec.bootc image and digest.
+	ImagePin
+)
+
+// Pin is one checksum-pinned upstream artifact or Platform image pin.
 type Pin struct {
 	File    string
+	Kind    PinKind
 	Version string
 	URL     string
 	SHA256  string
+	Image   string
+	Tag     string
+	Digest  string
 
-	version, source, digest scalar
+	version, source, digest, imageScalar scalar
 }
 
 // Result is what a check found for one pin.
@@ -47,26 +64,48 @@ type Result struct {
 	// HashOK is true when the pinned URL still serves the pinned sha256.
 	HashOK  bool
 	HashErr error
-	// Latest* describe the upstream release the pin could move to. They are
-	// empty when there is nothing newer, no rule to read it, or freshness was
-	// not asked for.
+	// Latest* describe the upstream release the pin could move to.
 	LatestTag     string
 	LatestVersion string
 	LatestURL     string
 	LatestSHA256  string
+	// DigestOK and DigestErr are the image pin equivalent of HashOK and HashErr.
+	DigestOK  bool
+	DigestErr error
+	// LatestDigest and friends describe the image digest a rule resolves.
+	LatestDigest              string
+	LatestDigestType          string
+	LatestVersionLabel        string
+	ResolvedOn                string
+	NeedsEntitledConfirmation bool
 	// Note says why a newer release did not produce a candidate.
 	Note     string
 	FreshErr error
 }
 
-// VersionLine is where the version is written, for a report a person can open.
-func (p Pin) VersionLine() int { return p.version.line }
+// VersionLine is where the pin is written, for a report a person can open.
+func (p Pin) VersionLine() int {
+	if p.Kind == ImagePin {
+		return p.imageScalar.line
+	}
+	return p.version.line
+}
 
 // Newer reports whether the upstream has a release the pin does not name.
-func (r Result) Newer() bool { return r.LatestTag != "" }
+func (r Result) Newer() bool {
+	if r.Pin.Kind == ImagePin {
+		return r.LatestDigest != "" && r.LatestDigest != r.Pin.Digest
+	}
+	return r.LatestTag != ""
+}
 
-// Movable reports whether a candidate URL and hash were resolved.
-func (r Result) Movable() bool { return r.LatestURL != "" && r.LatestSHA256 != "" }
+// Movable reports whether a candidate pin was resolved.
+func (r Result) Movable() bool {
+	if r.Pin.Kind == ImagePin {
+		return r.DigestOK && r.DigestErr == nil && r.FreshErr == nil && r.LatestDigest != "" && r.LatestDigest != r.Pin.Digest && r.LatestDigestType != ""
+	}
+	return r.LatestURL != "" && r.LatestSHA256 != ""
+}
 
 // Options controls what a check does.
 type Options struct {
@@ -79,6 +118,10 @@ type Options struct {
 	// Rules read a version out of a release tag. Without one, a newer release is
 	// reported but never turned into a candidate.
 	Rules []Rule
+	// Images say which digest a Platform image tag resolves to.
+	Images []ImageRule
+	// Now fixes the clock for tests; zero means the current time.
+	Now time.Time
 }
 
 // Check walks the roots, finds every pin and verifies it.
@@ -94,9 +137,16 @@ func Check(roots []string, opts Options) ([]Result, error) {
 	var out []Result
 	for _, p := range pins {
 		r := Result{Pin: p}
-		r.HashOK, r.HashErr = verify(client, p.URL, p.SHA256)
-		if opts.Fresh {
-			checkFresh(client, opts, &r)
+		if p.Kind == ImagePin {
+			r.DigestOK, r.DigestErr = verifyImage(client, p)
+			if opts.Fresh && r.DigestOK && r.DigestErr == nil {
+				checkFreshImage(client, opts, &r)
+			}
+		} else {
+			r.HashOK, r.HashErr = verify(client, p.URL, p.SHA256)
+			if opts.Fresh {
+				checkFresh(client, opts, &r)
+			}
 		}
 		out = append(out, r)
 	}
@@ -159,8 +209,7 @@ func hashOf(client *http.Client, raw string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// Apply writes the resolved candidates back, one scalar at a time, so the rest
-// of the file — comments, blank lines, order — is untouched.
+// Apply writes the resolved candidates back, preserving everything around them.
 func Apply(results []Result) (int, error) {
 	byFile := map[string][]Result{}
 	for _, r := range results {
@@ -174,16 +223,24 @@ func Apply(results []Result) (int, error) {
 	}
 	sort.Strings(files)
 
+	type pending struct {
+		path string
+		data []byte
+	}
+	var writes []pending
 	moved := 0
 	for _, f := range files {
 		data, err := os.ReadFile(f)
 		if err != nil {
 			return moved, err
 		}
-		text := string(data)
-		lines := strings.Split(text, "\n")
+		lines := splitFileLines(string(data))
+		var images []Result
 		for _, r := range byFile[f] {
-			var err error
+			if r.Pin.Kind == ImagePin {
+				images = append(images, r)
+				continue
+			}
 			lines, err = setScalar(lines, r.Pin.version, "version", r.LatestVersion)
 			if err != nil {
 				return moved, fmt.Errorf("%s: %w", f, err)
@@ -198,33 +255,108 @@ func Apply(results []Result) (int, error) {
 			}
 			moved++
 		}
-		if err := os.WriteFile(f, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+		sortImageResults(images)
+		for _, r := range images {
+			lines, err = applyImage(lines, r)
+			if err != nil {
+				return moved, fmt.Errorf("%s: %w", f, err)
+			}
+			moved++
+		}
+		out := joinFileLines(lines)
+		if err := reparseYAML(out); err != nil {
+			return moved, fmt.Errorf("%s: rewritten file does not parse: %w", f, err)
+		}
+		writes = append(writes, pending{path: f, data: []byte(out)})
+	}
+	for _, w := range writes {
+		if err := os.WriteFile(w.path, w.data, 0o644); err != nil {
 			return moved, err
 		}
 	}
 	return moved, nil
 }
 
-// setScalar replaces one value on its line, keeping indentation, quoting and a
-// trailing comment.
-func setScalar(lines []string, s scalar, key, value string) ([]string, error) {
+func splitFileLines(text string) []fileLine {
+	var out []fileLine
+	for len(text) > 0 {
+		i := strings.IndexByte(text, '\n')
+		if i < 0 {
+			out = append(out, fileLine{body: text})
+			break
+		}
+		body := text[:i]
+		eol := "\n"
+		if strings.HasSuffix(body, "\r") {
+			body = body[:len(body)-1]
+			eol = "\r\n"
+		}
+		out = append(out, fileLine{body: body, eol: eol})
+		text = text[i+1:]
+	}
+	return out
+}
+
+func joinFileLines(lines []fileLine) string {
+	var b strings.Builder
+	for _, l := range lines {
+		b.WriteString(l.body)
+		b.WriteString(l.eol)
+	}
+	return b.String()
+}
+
+func reparseYAML(text string) error {
+	dec := yaml.NewDecoder(strings.NewReader(text))
+	for {
+		var doc yaml.Node
+		if err := dec.Decode(&doc); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
+func setScalar(lines []fileLine, s scalar, key, value string) ([]fileLine, error) {
 	if s.line <= 0 || s.line > len(lines) {
 		return nil, fmt.Errorf("line %d for %s is out of range", s.line, key)
 	}
-	line := lines[s.line-1]
-	idx := strings.Index(line, key+":")
+	body := lines[s.line-1].body
+	idx := strings.Index(body, key+":")
 	if idx < 0 {
 		return nil, fmt.Errorf("line %d does not declare %s", s.line, key)
 	}
-	prefix := line[:idx+len(key)+1]
-	rest := line[idx+len(key)+1:]
-	comment := ""
-	if i := strings.Index(rest, "#"); i >= 0 {
-		// Keep the whitespace before the comment exactly as it was.
-		before := strings.TrimRight(rest[:i], " \t")
-		comment = rest[len(before):]
+	rest := body[idx+len(key)+1:]
+	lead := len(rest) - len(strings.TrimLeft(rest, " \t"))
+	start := idx + len(key) + 1 + lead
+	end := len(body)
+	switch s.style {
+	case yaml.DoubleQuotedStyle, yaml.SingleQuotedStyle:
+		if start < len(body) && (body[start] == '"' || body[start] == '\'') {
+			quote := body[start]
+			end = start + 1
+			for end < len(body) {
+				if body[end] == quote && body[end-1] != '\\' {
+					end++
+					break
+				}
+				end++
+			}
+		}
+	default:
+		for i := start; i < len(body); i++ {
+			if body[i] == ' ' || body[i] == '\t' {
+				end = i
+				break
+			}
+		}
 	}
-	lines[s.line-1] = prefix + " " + quote(value, s.style) + comment
+	if start >= len(body) || end <= start {
+		return nil, fmt.Errorf("line %d has no %s scalar", s.line, key)
+	}
+	lines[s.line-1].body = body[:start] + quote(value, s.style) + body[end:]
 	return lines, nil
 }
 
@@ -308,6 +440,9 @@ func findInFile(path string) ([]Pin, error) {
 				break
 			}
 			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if p, ok := findPlatformPin(&doc, path); ok {
+			out = append(out, p)
 		}
 		walk(&doc, nil, func(n, parent *yaml.Node) {
 			if p, ok := pinOf(n, parent, path); ok {

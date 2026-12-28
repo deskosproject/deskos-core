@@ -3,23 +3,22 @@
   "extends": ["config:recommended", ":dependencyDashboard"],
   "ignorePaths": ["internal/compiler/testdata/golden/**", "tests/identity/samba/Dockerfile"],
   "description": [
-    "Pins DeskOS keeps by hand: the platform bootc base image (tag + digest),",
-    "the binary artifacts of the example. The scanner and action pins in the",
-    "workflows move by hand too, because the token cannot write there.",
-    "The Dockerfile/actions managers from config:recommended cover the rest.",
+    "Pins DeskOS keeps by hand: the binary artifacts of the example. Platform",
+    "bootc base images move through deskosctl track (track.yaml), not Renovate.",
+    "The scanner and action pins in the workflows move by hand too, because the",
+    "token cannot write there. The Dockerfile/actions managers from",
+    "config:recommended cover the rest.",
     "NOTE: a binary artifact has a sha256 that Renovate cannot compute, so its",
-    "PR bumps the version only and the checksum must be filled before merge;",
-    "the CentOS Stream 10 base-image digest IS updated automatically, while the",
-    "RHEL 10 one is moved by hand (see the packageRules below). The Samba DC",
-    "fixture is ignored: it installs Samba from Fedora at build time, so its base",
-    "digest is a disposable test input, bumped by hand. Action versions",
+    "PR bumps the version only and the checksum must be filled before merge. The",
+    "Samba DC fixture is ignored: it installs Samba from Fedora at build time, so",
+    "its base digest is a disposable test input, bumped by hand. Action versions",
     "are bumped by hand too, for the same reason the token has no workflows",
     "permission (see the last packageRule)."
   ],
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Platform bootc base image (tag + digest)",
+      "description": "Platform bootc base image (tag + digest); replaced by deskosctl track (track.yaml)",
       "managerFilePatterns": ["/^resources/platforms/[^/]+\\.yaml$/"],
       "matchStrings": [
         "image: (?<depName>\\S+):(?<currentValue>[\\w.\\-]+)\\n(?:\\s*#[^\\n]*\\n)?\\s+digest: (?<currentDigest>sha256:[a-f0-9]{64})"
@@ -57,6 +56,12 @@
   ],
   "packageRules": [
     {
+      "description": "deskosctl track moves Platform base image digests from track.yaml, not Renovate.",
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": ["resources/platforms/*.yaml"],
+      "enabled": false
+    },
+    {
       "description": "Base images and scanners: review before merging",
       "matchDatasources": ["docker", "github-releases"],
       "addLabels": ["renovate", "pinned-input"]
@@ -69,7 +74,7 @@
       "enabled": false
     },
     {
-      "description": "The RHEL 10 base image needs a Red Hat subscription to list its tags and refuses anonymous reads; this repository carries no subscription credential, so that digest is a deliberate, hand-made move. Disabled here so the dashboard does not show a permanent lookup failure.",
+      "description": "The RHEL 10 base image digest is resolved by deskosctl track from public Red Hat catalog evidence and marked needs-entitled-confirmation until a downstream organization's entitled build confirms it against the entitled source. Disabled for Renovate so it does not attempt an anonymous lookup.",
       "matchPackageNames": ["registry.redhat.io/**"],
       "enabled": false
     },

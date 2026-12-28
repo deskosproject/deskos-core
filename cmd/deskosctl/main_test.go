@@ -2,7 +2,11 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -196,5 +200,266 @@ func TestVersion(t *testing.T) {
 	}
 	if code, _, _ = runCLI("version", "extra"); code != exitUsage {
 		t.Errorf("version with an argument: exit %d", code)
+	}
+}
+
+type cliRewrite struct{ to string }
+
+func (h cliRewrite) RoundTrip(req *http.Request) (*http.Response, error) {
+	u := *req.URL
+	u.Scheme = "http"
+	u.Host = strings.TrimPrefix(h.to, "http://")
+	req2 := req.Clone(req.Context())
+	req2.URL = &u
+	return http.DefaultTransport.RoundTrip(req2)
+}
+
+func serveCLIRewrite(t *testing.T, srv *httptest.Server) {
+	t.Helper()
+	old := http.DefaultClient.Transport
+	http.DefaultClient.Transport = cliRewrite{to: srv.URL}
+	t.Cleanup(func() { http.DefaultClient.Transport = old })
+}
+
+func cliDigest(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func cliQuayBodies() (configBody, configDigest, manifestBody, amdDigest, indexBody, indexDigest string) {
+	configBody = `{"architecture":"amd64","os":"linux","config":{"Labels":{"org.opencontainers.image.version":"10.3.20261224.0"}}}`
+	configDigest = cliDigest(configBody)
+	manifestBody = `{"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"digest":"` + configDigest + `"}}`
+	amdDigest = cliDigest(manifestBody)
+	indexBody = `{"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"digest":"` + amdDigest + `","platform":{"os":"linux","architecture":"amd64"}}]}`
+	indexDigest = cliDigest(indexBody)
+	return
+}
+
+func cliQuayMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/auth", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"token":"test-token"}`))
+	})
+	return mux
+}
+
+func serveCLIManifest(mux *http.ServeMux, ref, contentType, body string) {
+	digest := cliDigest(body)
+	mux.HandleFunc("/v2/test/repo/manifests/"+ref, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Docker-Content-Digest", digest)
+		_, _ = w.Write([]byte(body))
+	})
+}
+
+func cliPlatformFile(t *testing.T, digest string) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "platform.yaml")
+	body := `apiVersion: core.deskos.org/v1alpha1
+kind: Platform
+metadata:
+  name: demo
+spec:
+  bootc:
+    image: quay.io/test/repo:10
+    # 10 index, resolved 2026-12-24, version 10.3.20261224.0.
+    digest: ` + digest + `
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rules := filepath.Join(dir, "track.yaml")
+	if err := os.WriteFile(rules, []byte("images:\n  - match: quay.io/test/repo\n    digest: index\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir, rules
+}
+
+func TestTrackCLIWriteFailClosedOnPinLookupFailure(t *testing.T) {
+	configBody, configDigest, manifestBody, amdDigest, indexBody, indexDigest := cliQuayBodies()
+	mux := cliQuayMux()
+	serveCLIManifest(mux, "10", "application/vnd.oci.image.index.v1+json", indexBody)
+	serveCLIManifest(mux, indexDigest, "application/vnd.oci.image.index.v1+json", indexBody)
+	serveCLIManifest(mux, amdDigest, "application/vnd.oci.image.manifest.v1+json", manifestBody)
+	mux.HandleFunc("/v2/test/repo/blobs/"+configDigest, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(configBody))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	serveCLIRewrite(t, srv)
+
+	pinned := cliDigest("missing-pin")
+	dir, rules := cliPlatformFile(t, pinned)
+	before, err := os.ReadFile(filepath.Join(dir, "platform.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := runCLI("track", "--fresh", "--write", "--rules", rules, dir)
+	if code == exitOK {
+		t.Fatalf("track exited 0 on a failed pin lookup: %s", out)
+	}
+	if !strings.Contains(out, "DIGEST MISSING") {
+		t.Fatalf("output lacks the pin failure: %s", out)
+	}
+	if !strings.Contains(errOut, "refusing to write") {
+		t.Fatalf("stderr = %s", errOut)
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "platform.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("failed pin lookup changed the file:\n%s", after)
+	}
+}
+
+func TestTrackCLIWriteFailClosedOnResolutionFailure(t *testing.T) {
+	configBody, configDigest, manifestBody, amdDigest, indexBody, indexDigest := cliQuayBodies()
+	mux := cliQuayMux()
+	serveCLIManifest(mux, indexDigest, "application/vnd.oci.image.index.v1+json", indexBody)
+	serveCLIManifest(mux, amdDigest, "application/vnd.oci.image.manifest.v1+json", manifestBody)
+	mux.HandleFunc("/v2/test/repo/blobs/"+configDigest, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(configBody))
+	})
+	mux.HandleFunc("/v2/test/repo/manifests/10", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "tag lookup failed", http.StatusInternalServerError)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	serveCLIRewrite(t, srv)
+
+	dir, rules := cliPlatformFile(t, indexDigest)
+	before, err := os.ReadFile(filepath.Join(dir, "platform.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := runCLI("track", "--fresh", "--write", "--rules", rules, dir)
+	if code == exitOK {
+		t.Fatalf("track exited 0 on a failed tag lookup: %s", out)
+	}
+	if !strings.Contains(out, "upstream unknown") {
+		t.Fatalf("output lacks the lookup failure: %s", out)
+	}
+	if !strings.Contains(errOut, "refusing to write") {
+		t.Fatalf("stderr = %s", errOut)
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "platform.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("failed tag lookup changed the file:\n%s", after)
+	}
+}
+
+func TestTrackCLIRHELChangeMarksNeedsEntitledConfirmation(t *testing.T) {
+	oldDigest := cliDigest("rhel-old")
+	newDigest := cliDigest("rhel-new")
+	listDigest := cliDigest("rhel-list")
+	repoPath := "/api/containers/v1/repositories/registry/registry.access.redhat.com/repository/rhel10/rhel-bootc/images"
+	row := func(digest string) map[string]any {
+		return map[string]any{
+			"architecture": "amd64",
+			"repositories": []map[string]any{{
+				"registry":                "registry.access.redhat.com",
+				"repository":              "rhel10/rhel-bootc",
+				"published":               true,
+				"manifest_schema2_digest": digest,
+				"manifest_list_digest":    listDigest,
+				"tags":                    []map[string]any{{"name": "10.3"}},
+			}},
+			"parsed_data": map[string]any{"labels": []map[string]any{{"name": "org.opencontainers.image.version", "value": "10.3"}}},
+		}
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc(repoPath, func(w http.ResponseWriter, r *http.Request) {
+		filter := r.URL.Query().Get("filter")
+		data := []map[string]any{}
+		switch filter {
+		case "repositories.tags.name==10.3":
+			data = append(data, row(newDigest))
+		case "repositories.manifest_schema2_digest==" + oldDigest, "repositories.manifest_schema2_digest==" + newDigest:
+			data = append(data, row(strings.TrimPrefix(filter, "repositories.manifest_schema2_digest==")))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data, "page": 0, "page_size": 100, "total": len(data)})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	serveCLIRewrite(t, srv)
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rhel.yaml")
+	body := `apiVersion: core.deskos.org/v1alpha1
+kind: Platform
+metadata:
+  name: rhel-demo
+spec:
+  bootc:
+    image: registry.redhat.io/rhel10/rhel-bootc:10.3
+    # 10.3 linux/amd64, resolved 2026-12-24, version 10.3.
+    digest: ` + oldDigest + `
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rules := filepath.Join(dir, "track.yaml")
+	if err := os.WriteFile(rules, []byte("images:\n  - match: registry.redhat.io/rhel10/rhel-bootc\n    digest: linux/amd64\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := runCLI("track", "--fresh", "--write", "--rules", rules, dir)
+	if code != exitOK {
+		t.Fatalf("exit %d: %s\n%s", code, out, errOut)
+	}
+	if !strings.Contains(out, "needs-entitled-confirmation") {
+		t.Fatalf("output lacks the confirmation marker: %s", out)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(after), "digest: "+newDigest) {
+		t.Fatalf("RHEL digest was not written:\n%s", after)
+	}
+}
+
+func TestTrackCLIWriteFailClosedOnAmbiguousIndex(t *testing.T) {
+	_, _, _, amdDigest, oldBody, oldDigest := cliQuayBodies()
+	ambiguous := `{"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
+		`{"digest":"` + amdDigest + `","platform":{"os":"linux","architecture":"amd64"}},` +
+		`{"digest":"` + amdDigest + `","platform":{"os":"linux","architecture":"amd64"}}]}`
+	mux := cliQuayMux()
+	serveCLIManifest(mux, oldDigest, "application/vnd.oci.image.index.v1+json", oldBody)
+	mux.HandleFunc("/v2/test/repo/manifests/10", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
+		w.Header().Set("Docker-Content-Digest", cliDigest(ambiguous))
+		_, _ = w.Write([]byte(ambiguous))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	serveCLIRewrite(t, srv)
+
+	dir, rules := cliPlatformFile(t, oldDigest)
+	before, err := os.ReadFile(filepath.Join(dir, "platform.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := runCLI("track", "--fresh", "--write", "--rules", rules, dir)
+	if code == exitOK {
+		t.Fatalf("track exited 0 on an ambiguous index: %s", out)
+	}
+	if !strings.Contains(out, "ambiguous") {
+		t.Fatalf("output lacks the ambiguity: %s", out)
+	}
+	if !strings.Contains(errOut, "refusing to write") {
+		t.Fatalf("stderr = %s", errOut)
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "platform.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("ambiguous index changed the file:\n%s", after)
 	}
 }

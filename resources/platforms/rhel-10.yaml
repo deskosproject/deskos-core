@@ -9,9 +9,10 @@ spec:
   architectures: [x86_64]
   packageManager: rpm
   bootc:
-    image: registry.redhat.io/rhel10/rhel-bootc:10.3
     # x86_64 manifest, created 2026-12-24. Kernel 6.12.0-264.29.1.el10_3
     # measured by the factory probe.
+    image: registry.redhat.io/rhel10/rhel-bootc:10.3
+    # 10.3 linux/amd64, resolved 2026-12-27, version 10.3.
     digest: sha256:3cb313b83c6a9dc4dd52b3d1e8b14f7c21c883be11b2aec2a516f4a7224ebcd9
   distribution:
     # rhel-bootc and images derived from it are covered by the RHEL EULA and
@@ -133,7 +134,7 @@ spec:
     package: gtk-update-icon-cache
     command: gtk-update-icon-cache --force --quiet
   downloads:
-    # Not measured on this base: RHEL 10's base is behind a subscription this
+    # Not measured on the RHEL base: RHEL 10 is behind a subscription this
     # repository does not carry (ADR 0004). The EL bases that are public do ship curl
     # (measured 2026-10-18 in centos-bootc:stream10 and almalinux-bootc:10, curl
     # 8.12.1), and RHEL's own package manager needs it for the same reason.

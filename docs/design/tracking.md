@@ -1,26 +1,31 @@
 # Tracking the checksum-pinned resources
 
-**Status:** implemented (2026-10-27). A pin can be found, checked and moved when
-a curated rule says how to read its version from the release tag. The weekly
-workflow opens the bundle; a person merges it.
+**Status:** implemented (2026-10-27; Platform image digests 2026-12-27). A pin
+can be found, checked and moved when a curated rule says how to read its
+version or resolve its digest. The weekly workflow opens the bundle; a person
+merges it.
 
 A `BinaryArtifact` and a GNOME extension source name an upstream file, a version
-and a sha256. Renovate keeps base-image digests and Actions current but resolves
-neither, because the version lives in the URL and no tool knows how the asset is
-named. `deskosctl track` answers two questions without deciding anything:
+and a sha256. A `Platform` names a bootc base image tag and a digest. Renovate
+keeps Dockerfile bases current but resolves neither the URL version nor a
+platform digest rule; Actions move by hand. `deskosctl track` answers two
+questions without deciding anything:
 
-- **Is the pin honest?** The URL is downloaded and hashed; a different file is a
-  mismatch, not a silent update.
-- **Is there something newer?** For a GitHub release URL, `--fresh` asks for the
-  latest release tag. Any other URL has no answer, which is not an error.
+- **Is the pin honest?** The URL is downloaded and hashed, or the image digest
+  is checked in its registry; a mismatch or a missing digest is a failure, not a
+  silent update.
+- **Is there something newer?** For a GitHub release URL, or a Platform image
+  tag, `--fresh` asks upstream for the latest release or digest. An artifact URL
+  that is not a GitHub release has no answer, which is not an error.
 
 ```
 deskosctl track [--fresh] [--write] [--rules FILE] ROOT...
 ```
 
-It prints one line per pin and exits non-zero when a hash does not match or
-`--fresh` finds a newer release. The GitHub token comes from `$GITHUB_TOKEN`; it
-is not a flag, so it does not appear in a process list.
+It prints one line per pin and exits non-zero when a hash or digest does not
+match or `--fresh` finds a newer release or digest to move. The GitHub token
+comes from `$GITHUB_TOKEN`; it is not a flag, so it does not appear in a process
+list.
 
 ## Why it lives beside the command
 
@@ -42,6 +47,48 @@ spec:
     sha256: 3e60…
 ```
 
+A `Platform` pins `spec.bootc.image` and `spec.bootc.digest`:
+
+```yaml
+spec:
+  bootc:
+    image: quay.io/centos-bootc/centos-bootc:stream10
+    # stream10 index, resolved 2026-12-27, version 10.
+    digest: sha256:0df2ed8fd881b36b34f559c59eb5c4a51992f69b1ce05203307ce29ed1a76f87
+```
+
+## Platform image pins
+
+Without `--fresh`, `track` asks the registry whether the pinned digest still
+exists. With `--fresh`, it resolves the current digest of the tag: `quay.io`
+through the Registry API v2 anonymous token flow, and `registry.redhat.io`
+through the public Red Hat catalog.
+
+The `images` list in `track.yaml` names the digest each image pins: `index` for
+the multi-arch index, or `linux/amd64` for the amd64 manifest. A rule may name
+`variant: v2`; without a variant exactly one unvaried `linux/amd64` descriptor
+is required. Without a rule the pin is reported and not moved.
+
+For RHEL, the public catalog under `registry.access.redhat.com` is evidence for
+`registry.redhat.io`, not source truth. The lookup requires the exact published
+repository and tag, reads every page, and rejects conflicting digests. A changed
+digest is marked `needs-entitled-confirmation` until a downstream
+organization's entitled build confirms it against the entitled source.
+
+`--write` rewrites the `digest:` scalar and one generated line immediately
+above it:
+
+```
+# <tag> <index|linux/amd64>, resolved YYYY-MM-DD.
+```
+
+It adds `, version <label>` before the period when the registry exposes
+`org.opencontainers.image.version`, and never treats a missing label as missing
+platform evidence. `--write` only accepts a block mapping with plain `image`
+and `digest` lines, rewrites the scalar span and the generated line, preserves
+spaces and line endings including CRLF, and reparses before saving. Duplicate
+or displaced generated lines fail without writing.
+
 ## Moving a pin
 
 The release tag does not always carry the version (`extensions.gnome.org-v110`
@@ -57,12 +104,13 @@ Everything else stays byte for byte.
 `track.yml` runs on Monday, or on dispatch: it builds the tool, runs
 `track --fresh --write --rules track.yaml resources`, regenerates the goldens, and
 opens one pull request with **a commit per resource** and the goldens in a commit
-of their own. Nothing is published and nothing is merged.
+of their own. A RHEL digest change adds `needs-entitled-confirmation` to that
+pull request. Nothing is published and nothing is merged.
 
 Two things a reviewer should know:
 
 - a bundle opened with `GITHUB_TOKEN` does not trigger other workflows, so its
   checks run only when a person re-runs or pushes to it. Do not merge it without
   a green `make check` or a re-run `validate`;
-- if a candidate asset is missing or has no hash, the pin is reported and left
-  alone rather than moved on an assumption.
+- if a candidate asset is missing or has no hash or digest, the pin is reported
+  and left alone rather than moved on an assumption.
