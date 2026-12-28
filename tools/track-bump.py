@@ -42,12 +42,20 @@ MEASUREMENT_PATTERNS = (
 )
 BASE_OBJECT = re.compile(r'("base"\s*:\s*\{)([^{}]*)(\})', re.S)
 BASE_DIGEST = re.compile(r'("digest"\s*:\s*")(sha256:[0-9a-f]{64})(")')
-TRACK_VERIFY_RE = re.compile(
-    r"^(?P<path>\S*resources/platforms/(?P<name>[^/\s]+)\.yaml):\d+ (?P<image>\S+) (?P<digest>sha256:[0-9a-f]{64}) ok$"
+SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+GENERATED_COMMENT_ANY_RE = re.compile(
+    r"^\s*# \S+ (?:index|linux/amd64), resolved \d{4}-\d{2}-\d{2}(?:, version .+)?\.$"
 )
-TRACK_UPSTREAM_RE = re.compile(
-    r"^(?P<path>\S*resources/platforms/(?P<name>[^/\s]+)\.yaml):\d+ (?P<image>\S+) upstream has (?P<digest>sha256:[0-9a-f]{64}) \((?P<type>index|linux/amd64)(?:, version [^)]*)?\)(?: needs-entitled-confirmation)?$"
-)
+SCALAR_PREFIX_RE_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def scalar_line_re(key: str) -> re.Pattern[str]:
+    pattern = SCALAR_PREFIX_RE_CACHE.get(key)
+    if pattern is None:
+        pattern = re.compile(r"^([ \t]*" + re.escape(key) + r":[ \t]*)(.*)$", re.S)
+        SCALAR_PREFIX_RE_CACHE[key] = pattern
+    return pattern
 
 
 @dataclasses.dataclass
@@ -61,6 +69,7 @@ class PlatformData:
     image_owned_dirs: list[str] = dataclasses.field(default_factory=list)
     system_groups: list[tuple[str, int]] = dataclasses.field(default_factory=list)
     has_repos: bool = False
+    file: str = ""
 
 
 @dataclasses.dataclass
@@ -76,11 +85,20 @@ class PlatformChange:
 
 
 @dataclasses.dataclass
-class TrackMove:
+class Move:
+    kind: str
+    file: str
     name: str
-    old_digest: str
-    new_digest: str
-    digest_type: str
+    image: str = ""
+    url: str = ""
+    old_value: str = ""
+    new_value: str = ""
+    old_url: str = ""
+    new_url: str = ""
+    old_sha256: str = ""
+    new_sha256: str = ""
+    digest_type: str = ""
+    needs_entitled: bool = False
 
 
 @dataclasses.dataclass
@@ -221,31 +239,480 @@ def plan_platform(
     )
 
 
-def track_moves_from_output(text: str) -> list[TrackMove]:
-    pinned: dict[str, str] = {}
-    moved: dict[str, tuple[str, str]] = {}
-    for line in text.splitlines():
-        match = TRACK_VERIFY_RE.match(line)
-        if match:
-            name, digest = match.group("name"), match.group("digest")
-            if name in pinned and pinned[name] != digest:
-                raise ValueError(f"track output has conflicting pinned digests for {name}")
-            pinned[name] = digest
-            continue
-        match = TRACK_UPSTREAM_RE.match(line)
-        if match:
-            name = match.group("name")
-            value = (match.group("digest"), match.group("type"))
-            if name in moved and moved[name] != value:
-                raise ValueError(f"track output has conflicting upstream digests for {name}")
-            moved[name] = value
-    moves = []
-    for name in sorted(moved):
-        if name not in pinned:
-            raise ValueError(f"track output lacks the pinned digest for {name}")
-        new_digest, digest_type = moved[name]
-        moves.append(TrackMove(name=name, old_digest=pinned[name], new_digest=new_digest, digest_type=digest_type))
+def normalize_repo_path(root: pathlib.Path, raw: str) -> str:
+    if not raw:
+        raise ValueError("move file is empty")
+    candidate = pathlib.Path(raw)
+    if candidate.is_absolute():
+        try:
+            candidate = candidate.resolve().relative_to(root.resolve())
+        except ValueError as exc:
+            raise ValueError(f"move file {raw} is outside {root}") from exc
+    text = candidate.as_posix()
+    if "\\" in raw or text.startswith("/") or text == ".." or text.startswith("../") or "/../" in text:
+        raise ValueError(f"unsafe move file path {raw!r}")
+    if any(part in ("", ".", "..") for part in pathlib.PurePosixPath(text).parts):
+        raise ValueError(f"unsafe move file path {raw!r}")
+    return text
+
+
+def load_moves(root: pathlib.Path, path: pathlib.Path) -> list[Move]:
+    root = pathlib.Path(root).resolve()
+    path = pathlib.Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"moves JSON {path} not found or not a regular file")
+    raw = path.read_text(encoding="utf-8")
+    if not raw.strip():
+        raise ValueError(f"moves JSON {path} is empty")
+    try:
+        rows = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"moves JSON {path} is not JSON: {exc}") from exc
+    if not isinstance(rows, list):
+        raise ValueError("moves JSON is not a list")
+    moves: list[Move] = []
+    seen: set[tuple] = set()
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"move {index} is not an object")
+        kind = row.get("kind")
+        if kind not in ("platform", "artifact"):
+            raise ValueError(f"move {index} has invalid kind {kind!r}")
+        file_value = row.get("file")
+        name = row.get("name")
+        if not isinstance(file_value, str) or not isinstance(name, str) or not name:
+            raise ValueError(f"move {index} needs file and name")
+        file_rel = normalize_repo_path(root, file_value)
+        if not file_rel.endswith((".yaml", ".yml")):
+            raise ValueError(f"move {index} file {file_rel} is not a resource YAML")
+        text_fields = {}
+        for field in (
+            "image", "url", "old_value", "new_value", "old_url", "new_url",
+            "old_sha256", "new_sha256", "digest_type",
+        ):
+            value = row.get(field, "")
+            if not isinstance(value, str):
+                raise ValueError(f"move {index} field {field} must be a string")
+            text_fields[field] = value
+        needs = row.get("needs_entitled_confirmation", False)
+        if not isinstance(needs, bool):
+            raise ValueError(f"move {index} needs_entitled_confirmation must be a boolean")
+        move = Move(
+            kind=kind,
+            file=file_rel,
+            name=name,
+            image=text_fields["image"],
+            url=text_fields["url"],
+            old_value=text_fields["old_value"],
+            new_value=text_fields["new_value"],
+            old_url=text_fields["old_url"],
+            new_url=text_fields["new_url"],
+            old_sha256=text_fields["old_sha256"],
+            new_sha256=text_fields["new_sha256"],
+            digest_type=text_fields["digest_type"],
+            needs_entitled=needs,
+        )
+        if not move.old_value or not move.new_value:
+            raise ValueError(f"move {index} lacks old or new value")
+        if kind == "platform":
+            if not move.image:
+                raise ValueError(f"platform move {name} lacks image")
+            if not SHA256_RE.fullmatch(move.old_value) or not SHA256_RE.fullmatch(move.new_value):
+                raise ValueError(f"platform move {name} digests are not canonical sha256")
+            if move.digest_type not in ("index", "linux/amd64"):
+                raise ValueError(f"platform move {name} has invalid digest_type {move.digest_type!r}")
+            if move.needs_entitled != (name in ENTITLED_PLATFORMS):
+                raise ValueError(f"platform move {name} has an inconsistent needs_entitled_confirmation")
+        else:
+            if not move.old_url or not move.new_url:
+                raise ValueError(f"artifact move {name} lacks url values")
+            if not HEX64_RE.fullmatch(move.old_sha256) or not HEX64_RE.fullmatch(move.new_sha256):
+                raise ValueError(f"artifact move {name} sha256 values are not 64 hex digits")
+            if move.needs_entitled:
+                raise ValueError(f"artifact move {name} must not need entitled confirmation")
+        key = (
+            move.kind, move.file, move.name, move.image, move.old_value, move.new_value,
+            move.old_url, move.new_url, move.old_sha256, move.new_sha256, move.digest_type,
+        )
+        if key in seen:
+            raise ValueError(f"duplicate move {index} for {move.file} {move.name}")
+        seen.add(key)
+        moves.append(move)
+    moves.sort(key=lambda item: (item.file, item.kind, item.name, item.old_value, item.new_value, item.old_url))
     return moves
+
+
+def split_line_eol(line: str) -> tuple[str, str]:
+    if line.endswith("\r\n"):
+        return line[:-2], "\r\n"
+    if line.endswith("\n"):
+        return line[:-1], "\n"
+    return line, ""
+
+
+def parse_scalar_line(line: str, key: str) -> tuple[str, str, str, str, str] | None:
+    if not line:
+        return None
+    body, eol = split_line_eol(line)
+    match = scalar_line_re(key).match(body)
+    if not match:
+        return None
+    prefix = match.group(1)
+    rest = match.group(2)
+    if not rest:
+        return None
+    if rest[0] in ("'", '"'):
+        quote = rest[0]
+        end = 1
+        while end < len(rest):
+            if rest[end] == quote and rest[end - 1] != "\\":
+                end += 1
+                break
+            end += 1
+        if end > len(rest) or rest[end - 1] != quote:
+            return None
+        value = rest[1:end - 1]
+        suffix = rest[end:]
+        return value, prefix, suffix, eol, quote
+    end = len(rest)
+    for i, ch in enumerate(rest):
+        if ch in " \t":
+            end = i
+            break
+    value = rest[:end]
+    return value, prefix, rest[end:], eol, ""
+
+
+def replace_scalar_line(line: str, key: str, old_value: str, new_value: str) -> str:
+    parsed = parse_scalar_line(line, key)
+    if parsed is None:
+        raise ValueError(f"line does not declare a {key} scalar")
+    value, prefix, suffix, eol, quote = parsed
+    if value != old_value:
+        raise ValueError(f"{key} is {value!r}, expected {old_value!r}")
+    if quote:
+        new_value = quote + new_value + quote
+    return prefix + new_value + suffix + eol
+
+
+@dataclasses.dataclass
+class CommentExpectation:
+    move: Move
+    indent: str
+    eol: str
+
+
+def validate_generated_comment_line(line: str, expectation: CommentExpectation) -> None:
+    body, eol = split_line_eol(line)
+    move = expectation.move
+    tag = move.image.rsplit(":", 1)[1] if ":" in move.image else ""
+    if not tag or "/" in tag or "@" in tag:
+        raise ValueError(f"platform move {move.name} image has no tag")
+    pattern = re.compile(
+        r"^" + re.escape(expectation.indent) + r"# " + re.escape(tag) + " "
+        + re.escape(move.digest_type) + r", resolved \d{4}-\d{2}-\d{2}"
+        + r"(?:, version [^\r\n]+)?\.$"
+    )
+    if not pattern.fullmatch(body):
+        raise ValueError(
+            f"{move.file}: generated comment does not match {tag} {move.digest_type}: {body.strip()!r}"
+        )
+    if eol != expectation.eol:
+        raise ValueError(f"{move.file}: generated comment line ending changed")
+
+
+def validate_move_files(root: pathlib.Path, moves: list[Move], changes: dict[str, tuple[str, str]]) -> None:
+    move_files = sorted({move.file for move in moves})
+    changed_yaml = sorted(path for path in changes if path.endswith((".yaml", ".yml")))
+    if changed_yaml != move_files:
+        extra = sorted(set(changed_yaml) - set(move_files))
+        missing = sorted(set(move_files) - set(changed_yaml))
+        raise ValueError(f"moves JSON and YAML diff differ: missing={missing} extra={extra}")
+    by_file: dict[str, list[Move]] = {}
+    for move in moves:
+        by_file.setdefault(move.file, []).append(move)
+    for file_rel in move_files:
+        old_text, new_text = changes[file_rel]
+        file_moves = by_file[file_rel]
+        platform_moves = [move for move in file_moves if move.kind == "platform"]
+        artifact_moves = [move for move in file_moves if move.kind == "artifact"]
+        if len(platform_moves) > 1:
+            raise ValueError(f"{file_rel}: multiple platform moves in one file are not supported")
+        old_lines = old_text.splitlines(keepends=True)
+        expected: list[str | CommentExpectation] = list(old_lines)
+        for move in platform_moves:
+            image_values = []
+            for line in old_lines:
+                parsed = parse_scalar_line(line, "image")
+                if parsed is not None:
+                    image_values.append(parsed[0])
+            if not image_values or any(value != move.image for value in image_values):
+                raise ValueError(
+                    f"{file_rel}: platform image {image_values!r} does not match moves JSON {move.image!r}"
+                )
+            digest_hits = [
+                (index, line)
+                for index, line in enumerate(expected)
+                if isinstance(line, str)
+                and (parsed := parse_scalar_line(line, "digest")) is not None
+                and parsed[0] == move.old_value
+            ]
+            if len(digest_hits) != 1:
+                raise ValueError(
+                    f"{file_rel}: expected one Platform digest {move.old_value}, found {len(digest_hits)}"
+                )
+            digest_index, digest_line = digest_hits[0]
+            new_digest_line = replace_scalar_line(digest_line, "digest", move.old_value, move.new_value)
+            digest_body, digest_eol = split_line_eol(digest_line)
+            indent = digest_body[: len(digest_body) - len(digest_body.lstrip(" \t"))]
+            old_comment_index = digest_index - 1
+            old_comment = None
+            if old_comment_index >= 0 and isinstance(expected[old_comment_index], str):
+                comment_body, _ = split_line_eol(expected[old_comment_index])
+                if GENERATED_COMMENT_ANY_RE.match(comment_body):
+                    old_comment = expected[old_comment_index]
+            if old_comment is not None:
+                _, comment_eol = split_line_eol(old_comment)
+                expected[old_comment_index] = CommentExpectation(move, indent, comment_eol)
+                expected[digest_index] = new_digest_line
+            else:
+                expected[digest_index] = new_digest_line
+                expected.insert(digest_index, CommentExpectation(move, indent, digest_eol))
+        consumed: set[tuple[str, int]] = set()
+        for move in artifact_moves:
+            changed = False
+            for key, old_val, new_val in (
+                ("version", move.old_value, move.new_value),
+                ("url", move.old_url, move.new_url),
+                ("sha256", move.old_sha256, move.new_sha256),
+            ):
+                match_index = None
+                for index, line in enumerate(expected):
+                    if not isinstance(line, str) or (key, index) in consumed:
+                        continue
+                    parsed = parse_scalar_line(line, key)
+                    if parsed is not None and parsed[0] == old_val:
+                        match_index = index
+                        break
+                if match_index is None:
+                    raise ValueError(
+                        f"{file_rel}: artifact move {move.name} has no {key} scalar matching {old_val!r}"
+                    )
+                consumed.add((key, match_index))
+                line = expected[match_index]
+                assert isinstance(line, str)
+                expected[match_index] = replace_scalar_line(line, key, old_val, new_val)
+                if old_val != new_val:
+                    changed = True
+            if not changed:
+                raise ValueError(f"{file_rel}: artifact move {move.name} changes no scalar")
+        actual_lines = new_text.splitlines(keepends=True)
+        if len(actual_lines) != len(expected):
+            raise ValueError(
+                f"{file_rel}: YAML changes lines outside the scalar and generated comment lines"
+            )
+        for number, (want, got) in enumerate(zip(expected, actual_lines), 1):
+            if isinstance(want, CommentExpectation):
+                try:
+                    validate_generated_comment_line(got, want)
+                except ValueError as exc:
+                    raise ValueError(f"{file_rel}:{number}: {exc}") from exc
+            elif got != want:
+                raise ValueError(
+                    f"{file_rel}:{number}: change outside moves JSON scalar lines or inconsistent with moves"
+                )
+
+
+def git_changes(root: pathlib.Path) -> dict[str, tuple[str, str]]:
+    root = pathlib.Path(root).resolve()
+    result = subprocess.run(
+        ["git", "-C", str(root), "diff", "--name-only", "-z", "HEAD"],
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.decode("utf-8", "replace").strip() or "git diff failed")
+    changes: dict[str, tuple[str, str]] = {}
+    for raw_path in result.stdout.split(b"\0"):
+        if not raw_path:
+            continue
+        path = raw_path.decode("utf-8")
+        if path.startswith("/") or path == ".." or path.startswith("../") or "/../" in path:
+            raise ValueError(f"unsafe changed path {path!r}")
+        old = subprocess.run(
+            ["git", "-C", str(root), "show", f"HEAD:{path}"],
+            capture_output=True,
+        )
+        if old.returncode != 0:
+            raise ValueError(f"changed path {path} is not in HEAD")
+        new_path = root / path
+        if new_path.is_symlink() or not new_path.is_file():
+            raise ValueError(f"changed path {path} is not a regular file")
+        changes[path] = (
+            old.stdout.decode("utf-8"),
+            new_path.read_bytes().decode("utf-8"),
+        )
+    return changes
+
+
+def load_patch_changes(root: pathlib.Path, patch: pathlib.Path) -> dict[str, tuple[str, str]]:
+    root = pathlib.Path(root).resolve()
+    patch = pathlib.Path(patch)
+    if patch.is_symlink() or not patch.is_file():
+        raise ValueError(f"patch {patch} not found or not a regular file")
+    if patch.stat().st_size == 0:
+        raise ValueError(f"patch {patch} is empty")
+    status = subprocess.run(
+        ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all"],
+        capture_output=True,
+        text=True,
+    )
+    if status.returncode != 0:
+        raise RuntimeError(status.stderr.strip() or "git status failed")
+    if status.stdout.strip():
+        raise ValueError("validator requires a clean checkout of main")
+    with tempfile.TemporaryDirectory() as tmp:
+        worktree = pathlib.Path(tmp) / "wt"
+        added = subprocess.run(
+            ["git", "-C", str(root), "worktree", "add", "--detach", "--quiet", str(worktree), "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+        if added.returncode != 0:
+            raise RuntimeError(added.stderr.strip() or "cannot create validation worktree")
+        try:
+            applied = subprocess.run(
+                ["git", "-C", str(worktree), "apply", "--binary", "--index", str(patch.resolve())],
+                capture_output=True,
+                text=True,
+            )
+            if applied.returncode != 0:
+                raise ValueError(f"patch does not apply: {(applied.stderr or applied.stdout).strip()}")
+            untracked = subprocess.run(
+                ["git", "-C", str(worktree), "ls-files", "--others", "--exclude-standard", "-z"],
+                capture_output=True,
+            )
+            if untracked.returncode != 0:
+                raise RuntimeError("cannot list untracked files in validation worktree")
+            if untracked.stdout:
+                raise ValueError("patch leaves untracked files")
+            raw = subprocess.run(
+                ["git", "-C", str(worktree), "diff", "--cached", "--raw", "-z", "HEAD"],
+                capture_output=True,
+            )
+            if raw.returncode != 0:
+                raise RuntimeError(raw.stderr.decode("utf-8", "replace").strip() or "git diff failed")
+            tokens = raw.stdout.split(b"\0")
+            index = 0
+            changes: dict[str, tuple[str, str]] = {}
+            while index < len(tokens):
+                meta = tokens[index]
+                index += 1
+                if not meta:
+                    continue
+                if not meta.startswith(b":"):
+                    raise ValueError("malformed raw diff record")
+                fields = meta[1:].split()
+                if len(fields) < 5:
+                    raise ValueError("malformed raw diff record")
+                old_mode, new_mode, _old_sha, _new_sha, raw_status = fields[:5]
+                if raw_status != b"M":
+                    raise ValueError(f"unsupported git status {raw_status.decode()} in patch")
+                if old_mode != b"100644" or new_mode != b"100644":
+                    raise ValueError(f"non-regular mode in patch: {old_mode.decode()} -> {new_mode.decode()}")
+                if index >= len(tokens):
+                    raise ValueError("raw diff record has no path")
+                path = tokens[index].decode("utf-8")
+                index += 1
+                if path.startswith("/") or path == ".." or path.startswith("../") or "/../" in path:
+                    raise ValueError(f"unsafe patch path {path!r}")
+                old = subprocess.run(
+                    ["git", "-C", str(worktree), "show", f"HEAD:{path}"],
+                    capture_output=True,
+                )
+                if old.returncode != 0:
+                    raise ValueError(f"patch path {path} does not exist in HEAD")
+                new_path = worktree / path
+                if new_path.is_symlink() or not new_path.is_file():
+                    raise ValueError(f"patch path {path} is not a regular file")
+                changes[path] = (
+                    old.stdout.decode("utf-8"),
+                    new_path.read_bytes().decode("utf-8"),
+                )
+            if not changes:
+                raise ValueError("patch has no changes")
+            return changes
+        finally:
+            subprocess.run(
+                ["git", "-C", str(root), "worktree", "remove", "--force", str(worktree)],
+                capture_output=True,
+            )
+            subprocess.run(["git", "-C", str(root), "worktree", "prune"], capture_output=True)
+
+
+def load_matrix_rel(root: pathlib.Path) -> dict[str, str]:
+    path = root / ".github/matrices/image-publish.json"
+    mapping = load_matrix(root)
+    rows = json.loads(read_raw_text(path))
+    out: dict[str, str] = {}
+    for row in rows:
+        token = row["token"]
+        record = row["exceptions"]
+        if not isinstance(record, str) or not record:
+            raise ValueError(f"image publish matrix row {token} has no exception record")
+        candidate = pathlib.PurePosixPath(record)
+        if candidate.is_absolute() or ".." in candidate.parts or len(candidate.parts) != 3 or candidate.parts[1] != "supply-chain":
+            raise ValueError(f"image publish matrix record {record} is not first-level supply-chain")
+        out[token] = candidate.as_posix()
+    return out
+
+
+def validate_full_changes(root: pathlib.Path, moves: list[Move], changes: dict[str, tuple[str, str]]) -> None:
+    root = pathlib.Path(root).resolve()
+    yaml_changes = {path: value for path, value in changes.items() if path.endswith((".yaml", ".yml"))}
+    move_files = {move.file for move in moves}
+    for path in changes:
+        if path.endswith((".yaml", ".yml")) and path not in move_files:
+            raise ValueError(f"change outside the track allowlist: {path}")
+    validate_move_files(root, moves, yaml_changes)
+    matrix = load_matrix_rel(root)
+    platform_moves = [move for move in moves if move.kind == "platform"]
+    public_moves = {move.name: move for move in platform_moves if move.name not in ENTITLED_PLATFORMS}
+    expected_exceptions: dict[str, Move] = {}
+    for name, move in public_moves.items():
+        if name not in matrix:
+            raise ValueError(f"moved public platform {name} has no exception record in the matrix")
+        record_rel = matrix[name]
+        if record_rel in expected_exceptions:
+            raise ValueError(f"two moved platforms share exception record {record_rel}")
+        expected_exceptions[record_rel] = move
+    for record_rel, move in expected_exceptions.items():
+        if record_rel not in changes:
+            raise ValueError(f"exception record {record_rel} was not updated for moved platform {move.name}")
+        old_text, new_text = changes[record_rel]
+        record = json.loads(old_text)
+        base = record.get("base") or {}
+        if base.get("image") != move.image:
+            raise ValueError(f"{record_rel}: exception base.image does not match {move.image}")
+        expected = update_base_digest_text(old_text, move.old_value, move.new_value)
+        if new_text != expected:
+            raise ValueError(f"{record_rel}: exception change is not only base.digest from old to new")
+    public_names = set(public_moves)
+    for path in changes:
+        if path in move_files or path in expected_exceptions:
+            continue
+        if path.startswith("resources/platforms/manifests/"):
+            name = path[len("resources/platforms/manifests/"):]
+            if "/" in name or not name.endswith(".txt"):
+                raise ValueError(f"manifest path is not first-level: {path}")
+            token = name[:-4]
+            if token not in public_names:
+                raise ValueError(f"manifest changed for platform that did not move publicly: {path}")
+            continue
+        if path.startswith("internal/compiler/testdata/golden/"):
+            if path.endswith("/") or "/../" in f"/{path}":
+                raise ValueError(f"unsafe golden path {path}")
+            continue
+        raise ValueError(f"change outside the track allowlist: {path}")
 
 
 def load_matrix(root: pathlib.Path) -> dict[str, pathlib.Path]:
@@ -582,6 +1049,7 @@ def build_pr_body(
     changes: list[PlatformChange],
     manifest_diffs: dict[str, tuple[list[str], list[str]]],
     prose: dict[str, list[tuple[int, str]]],
+    artifacts: list[Move] | None = None,
 ) -> str:
     lines = [
         "Resolved every checksum-pinned resource against upstream and moved the",
@@ -594,6 +1062,14 @@ def build_pr_body(
         "- the sha256 is the bytes of the new asset, not a copy of the old one;",
         "- the scheme changes nothing else: no kind, field or Plan shape.",
     ]
+    if artifacts:
+        lines += ["", "## Moved artifact pins", ""]
+        for move in artifacts:
+            detail = f"- `{move.name}` (`{move.file}`): `{move.old_value}` -> `{move.new_value}`"
+            if move.old_url != move.new_url:
+                detail += f"; URL `{move.old_url}` -> `{move.new_url}`"
+            detail += f"; sha256 `{move.old_sha256}` -> `{move.new_sha256}`"
+            lines.append(detail)
     if changes:
         lines += ["", "## Moved platform pins", ""]
         for change in changes:
@@ -620,9 +1096,10 @@ def build_pr_body(
             if not entries:
                 lines += ["No measurement comments found.", ""]
                 continue
+            path = change.pin.file or f"resources/platforms/{change.pin.name}.yaml"
             lines.append("```")
             for number, comment in entries:
-                lines.append(f"resources/platforms/{change.pin.name}.yaml:{number}: {comment}")
+                lines.append(f"{path}:{number}: {comment}")
             lines.append("```")
             lines.append("")
         if any(change.needs_entitled for change in changes):
@@ -642,24 +1119,36 @@ def build_pr_body(
 def prepare(
     root: pathlib.Path,
     deskosctl: str,
+    moves_path: pathlib.Path,
     body_out: pathlib.Path | None = None,
     runner=run_command,
-    track_output: str = "",
     sleep_fn=time.sleep,
 ) -> tuple[list[PlatformChange], dict[str, tuple[list[str], list[str]]], str]:
     root = pathlib.Path(root).resolve()
     matrix = load_matrix(root)
-    moves = track_moves_from_output(track_output)
+    moves = load_moves(root, moves_path)
+    changes_on_disk = git_changes(root)
+    move_files = {move.file for move in moves}
+    if set(changes_on_disk) != move_files:
+        extra = sorted(set(changes_on_disk) - move_files)
+        missing = sorted(move_files - set(changes_on_disk))
+        raise ValueError(f"moves JSON and git diff differ: missing={missing} extra={extra}")
+    validate_move_files(root, moves, changes_on_disk)
+    platform_moves = [move for move in moves if move.kind == "platform"]
+    artifact_moves = [move for move in moves if move.kind == "artifact"]
     changes = []
-    for move in moves:
+    for move in platform_moves:
         if move.name in ENTITLED_PLATFORMS:
+            if not move.needs_entitled:
+                raise ValueError(f"{move.name} must carry needs-entitled-confirmation")
             pin = PlatformData(
                 name=move.name,
-                image="",
-                digest=move.new_digest,
+                image=move.image,
+                digest=move.new_value,
                 manifest=None,
                 manifest_names=[],
                 entitled=True,
+                file=move.file,
             )
         else:
             if move.name not in matrix:
@@ -667,10 +1156,13 @@ def prepare(
             pin = plan_platform(deskosctl, root / "resources", move.name, runner, root)
             if pin.entitled:
                 raise ValueError(f"{move.name} must not be planned as a public platform")
-            if pin.digest != move.new_digest:
-                raise ValueError(f"plan digest {pin.digest} does not match track output {move.new_digest}")
+            if pin.image != move.image:
+                raise ValueError(f"plan image {pin.image} does not match moves JSON {move.image}")
+            if pin.digest != move.new_value:
+                raise ValueError(f"plan digest {pin.digest} does not match moves JSON {move.new_value}")
+            pin.file = move.file
         changes.append(
-            PlatformChange(pin=pin, old_digest=move.old_digest, digest_type=move.digest_type)
+            PlatformChange(pin=pin, old_digest=move.old_value, digest_type=move.digest_type)
         )
     manifest_results: dict[str, ManifestResult] = {}
     manifest_diffs: dict[str, tuple[list[str], list[str]]] = {}
@@ -698,11 +1190,11 @@ def prepare(
         staged_exceptions.append((record_path, updated))
     prose = {}
     for change in changes:
-        platform_path = root / "resources" / "platforms" / f"{change.pin.name}.yaml"
+        platform_path = root / change.pin.file
         if not platform_path.is_file():
             raise ValueError(f"platform resource {platform_path} not found")
         prose[change.pin.name] = prose_to_recheck(read_raw_text(platform_path))
-    body = build_pr_body(changes, manifest_diffs, prose)
+    body = build_pr_body(changes, manifest_diffs, prose, artifact_moves)
     if body_out:
         pathlib.Path(body_out).write_text(body, encoding="utf-8")
     else:
@@ -720,8 +1212,12 @@ def main(argv: list[str] | None = None) -> int:
     prep = sub.add_parser("prepare")
     prep.add_argument("--root", default=".")
     prep.add_argument("--deskosctl", default="bin/deskosctl")
+    prep.add_argument("--moves", required=True)
     prep.add_argument("--body-out")
-    prep.add_argument("--track-output", default="")
+    validate = sub.add_parser("validate")
+    validate.add_argument("--root", default=".")
+    validate.add_argument("--moves", required=True)
+    validate.add_argument("--patch", required=True)
     replay = sub.add_parser("replay")
     replay.add_argument("--root", default=".")
     replay.add_argument("--deskosctl", default="bin/deskosctl")
@@ -729,17 +1225,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "prepare":
-            track_output = read_raw_text(pathlib.Path(args.track_output)) if args.track_output else ""
             changes, _, _ = prepare(
                 pathlib.Path(args.root),
                 args.deskosctl,
+                pathlib.Path(args.moves),
                 pathlib.Path(args.body_out) if args.body_out else None,
-                track_output=track_output,
             )
             if not changes:
                 print("no platform digest moved")
             for change in changes:
                 print(f"{change.pin.name}: {change.old_digest} -> {change.pin.digest} ({change.digest_type})")
+        elif args.command == "validate":
+            root = pathlib.Path(args.root)
+            moves = load_moves(root, pathlib.Path(args.moves))
+            changes = load_patch_changes(root, pathlib.Path(args.patch))
+            validate_full_changes(root, moves, changes)
+            print(f"patch validated: {len(changes)} file(s), {len(moves)} move(s)")
         else:
             result = replay_manifest(pathlib.Path(args.root), args.deskosctl, args.platform)
             print(f"{args.platform}: manifest matches {result.from_ref}")

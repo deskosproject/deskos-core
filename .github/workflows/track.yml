@@ -64,15 +64,17 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -o pipefail
-          ./bin/deskosctl track --fresh --write --rules track.yaml resources | tee "$RUNNER_TEMP/track.out"
+          mkdir -p "$RUNNER_TEMP/track-artifact"
+          ./bin/deskosctl track --fresh --write \
+            --moves-out "$RUNNER_TEMP/track-artifact/moves.json" \
+            --rules track.yaml resources | tee "$RUNNER_TEMP/track.out"
 
       - name: Regenerate manifests, update exception base digests and build the PR body
         if: ${{ !inputs.replay_platform }}
         run: |
-          mkdir -p "$RUNNER_TEMP/track-artifact"
           python3 tools/track-bump.py prepare --root . \
             --deskosctl "$PWD/bin/deskosctl" \
-            --track-output "$RUNNER_TEMP/track.out" \
+            --moves "$RUNNER_TEMP/track-artifact/moves.json" \
             --body-out "$RUNNER_TEMP/track-artifact/body.md"
 
       - name: Replay one platform manifest with its current pin
@@ -127,7 +129,7 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: ${{ !inputs.dry_run && steps.changes.outputs.changed == 'true' }}
+        if: ${{ !inputs.dry_run && steps.changes.outputs.changed == 'true' && (github.event_name != 'schedule' || vars.TRACK_PUBLISH == 'true') }}
         with:
           name: track-bump
           path: ${{ runner.temp }}/track-artifact
@@ -139,10 +141,11 @@ jobs:
 
   publish:
     needs: prepare
-    if: github.ref == 'refs/heads/main' && !inputs.dry_run && needs.prepare.outputs.changed == 'true'
+    if: github.ref == 'refs/heads/main' && !inputs.dry_run && needs.prepare.outputs.changed == 'true' && (github.event_name != 'schedule' || vars.TRACK_PUBLISH == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -161,25 +164,44 @@ jobs:
       - name: Apply the patch and update the bot branch and pull request
         env:
           GH_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
+          STATUS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_TITLE: "chore(pins): track the checksum-pinned resources"
         run: |
           set -euo pipefail
           patch="$RUNNER_TEMP/track-artifact/track.patch"
           body="$RUNNER_TEMP/track-artifact/body.md"
+          moves="$RUNNER_TEMP/track-artifact/moves.json"
           branch="track/pins"
           title="$PR_TITLE"
           owner="${GITHUB_REPOSITORY%%/*}"
           repo_name="${GITHUB_REPOSITORY#*/}"
+          if [ -z "${GITHUB_RUN_ID:-}" ]; then
+            echo "::error::GITHUB_RUN_ID is missing" >&2
+            exit 1
+          fi
+          run_url="${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           if ! main_sha="$(git rev-parse HEAD)"; then
             echo "::error::cannot read the base main sha" >&2
             exit 1
           fi
-          for f in "$patch" "$body"; do
+          for f in "$patch" "$body" "$moves"; do
             if [ ! -f "$f" ] || [ -L "$f" ] || [ ! -s "$f" ]; then
               echo "::error::missing or empty artifact file $f" >&2
               exit 1
             fi
           done
+          if ! git ls-files --others --exclude-standard -z > "$RUNNER_TEMP/track-artifact/untracked-before.list"; then
+            echo "::error::cannot list untracked files" >&2
+            exit 1
+          fi
+          if [ -s "$RUNNER_TEMP/track-artifact/untracked-before.list" ]; then
+            echo "::error::untracked files are not supported" >&2
+            exit 1
+          fi
+          if ! python3 tools/track-bump.py validate --root . --moves "$moves" --patch "$patch"; then
+            echo "::error::artifact content validation failed" >&2
+            exit 1
+          fi
           validate_raw_diff() {
             local file="$1" meta oldmode newmode status path count=0
             while IFS= read -r -d '' meta; do
@@ -193,19 +215,15 @@ jobs:
                 return 1
               fi
               case "$status" in
-                M|A) ;;
+                M) ;;
                 *) echo "::error::unsupported git status $status for $path" >&2; return 1 ;;
               esac
               if [ "$newmode" != "100644" ]; then
                 echo "::error::non-regular mode $newmode for $path" >&2
                 return 1
               fi
-              if [ "$status" = "M" ] && [ "$oldmode" != "100644" ]; then
+              if [ "$oldmode" != "100644" ]; then
                 echo "::error::non-regular old mode $oldmode for $path" >&2
-                return 1
-              fi
-              if [ "$status" = "A" ] && [ "$oldmode" != "000000" ]; then
-                echo "::error::unexpected old mode $oldmode for added $path" >&2
                 return 1
               fi
               case "$path" in
@@ -359,6 +377,70 @@ jobs:
             fi
           fi
           remote_ref=""
+          verify_published_tip() {
+            local status_json status_record creator state target_url prefix run_id run_json run_record
+            if ! status_json="$(gh api "repos/$owner/$repo_name/commits/$remote_sha/statuses?per_page=100")"; then
+              echo "::error::cannot read track/pins statuses" >&2
+              return 1
+            fi
+            if ! status_record="$(printf '%s' "$status_json" | jq -c '[.[] | select(.context == "deskos-track/published")][0] // empty | {creator: .creator.login, state: .state, target_url: .target_url}')"; then
+              echo "::error::cannot parse track/pins statuses" >&2
+              return 1
+            fi
+            if [ -z "$status_record" ]; then
+              echo "::error::track/pins tip has no deskos-track/published status" >&2
+              return 1
+            fi
+            if ! creator="$(printf '%s' "$status_record" | jq -r '.creator // empty')"; then
+              echo "::error::cannot read published status creator" >&2
+              return 1
+            fi
+            if [ "$creator" != "github-actions[bot]" ]; then
+              echo "::error::published status creator is not github-actions[bot]" >&2
+              return 1
+            fi
+            if ! state="$(printf '%s' "$status_record" | jq -r '.state // empty')"; then
+              echo "::error::cannot read published status state" >&2
+              return 1
+            fi
+            if [ "$state" != "success" ]; then
+              echo "::error::published status state is not success" >&2
+              return 1
+            fi
+            if ! target_url="$(printf '%s' "$status_record" | jq -r '.target_url // empty')"; then
+              echo "::error::cannot read published status target_url" >&2
+              return 1
+            fi
+            prefix="${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY/actions/runs/"
+            case "$target_url" in
+              "$prefix"*) run_id="${target_url#"$prefix"}" ;;
+              *) echo "::error::published status target_url is not this repository run" >&2; return 1 ;;
+            esac
+            if [[ ! "$run_id" =~ ^[0-9]+$ ]]; then
+              echo "::error::published status target_url has no run id" >&2
+              return 1
+            fi
+            if ! run_json="$(gh api "repos/$owner/$repo_name/actions/runs/$run_id")"; then
+              echo "::error::cannot read the publishing workflow run" >&2
+              return 1
+            fi
+            if ! run_record="$(printf '%s' "$run_json" | jq -c '{path: .path, head_branch: .head_branch, event: .event}')"; then
+              echo "::error::cannot parse the publishing workflow run" >&2
+              return 1
+            fi
+            if [ "$(printf '%s' "$run_record" | jq -r '.path // empty')" != ".github/workflows/track.yml" ]; then
+              echo "::error::published status run is not track.yml" >&2
+              return 1
+            fi
+            if [ "$(printf '%s' "$run_record" | jq -r '.head_branch // empty')" != "main" ]; then
+              echo "::error::published status run is not from main" >&2
+              return 1
+            fi
+            case "$(printf '%s' "$run_record" | jq -r '.event // empty')" in
+              schedule|workflow_dispatch) ;;
+              *) echo "::error::published status run event is not schedule or workflow_dispatch" >&2; return 1 ;;
+            esac
+          }
           if [ -n "$remote_sha" ]; then
             if ! git fetch --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch"; then
               echo "::error::cannot fetch track/pins" >&2
@@ -373,43 +455,13 @@ jobs:
               exit 1
             fi
             remote_ref="refs/remotes/origin/$branch"
-            if ! bot_login="$(gh api user --jq .login)"; then
-              echo "::error::cannot read the authenticated login" >&2
-              exit 1
-            fi
-            if [ -z "$bot_login" ]; then
-              echo "::error::empty authenticated login" >&2
-              exit 1
-            fi
-            if ! activity="$(gh api "repos/$owner/$repo_name/activity?ref=refs/heads/$branch&per_page=100" | jq -c 'max_by(.timestamp) // empty | {actor: .actor.login, after: .after}')"; then
-              echo "::error::cannot read track/pins activity" >&2
-              exit 1
-            fi
-            if [ -z "$activity" ]; then
-              echo "::error::track/pins has no recorded activity" >&2
-              exit 1
-            fi
-            if ! activity_actor="$(printf '%s' "$activity" | jq -r '.actor // empty')"; then
-              echo "::error::cannot read track/pins activity actor" >&2
-              exit 1
-            fi
-            if ! activity_after="$(printf '%s' "$activity" | jq -r '.after // empty')"; then
-              echo "::error::cannot read track/pins activity after" >&2
-              exit 1
-            fi
-            if [ "$activity_actor" != "$bot_login" ]; then
-              echo "::error::track/pins last activity actor is not the PAT login" >&2
-              exit 1
-            fi
-            if [ "$activity_after" != "$remote_sha" ]; then
-              echo "::error::track/pins last activity after does not match remote sha" >&2
-              exit 1
-            fi
-            if [ -z "$pr_number" ]; then
-              if ! git merge-base --is-ancestor "$remote_sha" "$main_sha"; then
-                echo "::error::track/pins exists without an open pull request and is not in main" >&2
+            if [ -n "$pr_number" ]; then
+              if ! verify_published_tip; then
                 exit 1
               fi
+            elif ! git merge-base --is-ancestor "$remote_sha" "$main_sha"; then
+              echo "::error::track/pins exists without an open pull request and is not in main" >&2
+              exit 1
             fi
           elif [ -n "$pr_number" ]; then
             echo "::error::open track pull request has no track/pins branch" >&2
@@ -433,6 +485,10 @@ jobs:
               exit 0
             fi
           fi
+          if ! pushed_sha="$(git rev-parse HEAD)"; then
+            echo "::error::cannot read the pushed sha" >&2
+            exit 1
+          fi
           if [ -n "$remote_sha" ]; then
             if ! git push --force-with-lease="$branch:$remote_sha" origin "HEAD:refs/heads/$branch"; then
               echo "::error::lease push rejected" >&2
@@ -444,8 +500,26 @@ jobs:
               exit 1
             fi
           fi
+          if [ -z "${STATUS_TOKEN:-}" ]; then
+            echo "::error::STATUS_TOKEN is missing" >&2
+            exit 1
+          fi
+          if ! GH_TOKEN="$STATUS_TOKEN" gh api --method POST "repos/$owner/$repo_name/statuses/$pushed_sha" \
+            -f state=success \
+            -f context=deskos-track/published \
+            -f description="Track bump published by track.yml" \
+            -f target_url="$run_url" >/dev/null; then
+            echo "::error::cannot record the published status on track/pins" >&2
+            exit 1
+          fi
           if [ -n "$pr_number" ]; then
-            gh pr edit "$pr_number" --body-file "$body"
+            if ! gh pr edit "$pr_number" --body-file "$body"; then
+              echo "::error::cannot update track pull request" >&2
+              exit 1
+            fi
           else
-            gh pr create --base main --head "$branch" --title "$title" --body-file "$body"
+            if ! gh pr create --base main --head "$branch" --title "$title" --body-file "$body"; then
+              echo "::error::cannot open track pull request" >&2
+              exit 1
+            fi
           fi

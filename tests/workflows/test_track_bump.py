@@ -55,11 +55,119 @@ def plan_json(
     return json.dumps({"platform": {"name": name}, "artifact": artifact})
 
 
-def track_move(name: str, image: str, old: str, new: str, digest_type: str = "index", marker: bool = False, prefix: str = "/work") -> str:
-    suffix = " needs-entitled-confirmation" if marker else ""
+def platform_move(
+    name: str = "foo",
+    image: str = "quay.io/test/foo:1",
+    old: str = OLDD,
+    new: str = NEWD,
+    digest_type: str = "index",
+    needs_entitled: bool = False,
+    file: str | None = None,
+) -> dict:
+    return {
+        "kind": "platform",
+        "file": file or f"resources/platforms/{name}.yaml",
+        "name": name,
+        "image": image,
+        "old_value": old,
+        "new_value": new,
+        "digest_type": digest_type,
+        "needs_entitled_confirmation": needs_entitled,
+    }
+
+
+def artifact_move(
+    name: str = "deskos",
+    file: str = "resources/software/deskos.yaml",
+    old_version: str = "0.27.0",
+    new_version: str = "0.28.0",
+    old_url: str = "https://example.test/deskos-0.27.0",
+    new_url: str = "https://example.test/deskos-0.28.0",
+    old_sha: str = "a" * 64,
+    new_sha: str = "b" * 64,
+) -> dict:
+    return {
+        "kind": "artifact",
+        "file": file,
+        "name": name,
+        "url": old_url,
+        "old_value": old_version,
+        "new_value": new_version,
+        "old_url": old_url,
+        "new_url": new_url,
+        "old_sha256": old_sha,
+        "new_sha256": new_sha,
+        "needs_entitled_confirmation": False,
+    }
+
+
+def write_moves(path: pathlib.Path, moves: list[dict]) -> pathlib.Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(moves, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def init_git_repo(root: pathlib.Path) -> None:
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "Human"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "human@example.test"], check=True)
+
+
+def commit_all(root: pathlib.Path, message: str = "base") -> None:
+    subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", message], check=True)
+
+
+def scalar_platform(
+    digest: str = OLDD,
+    comment: str | None = None,
+    image: str = "quay.io/test/foo:1",
+    name: str = "foo",
+) -> str:
+    if comment is None:
+        tag = image.rsplit(":", 1)[1]
+        comment = f"# {tag} index, resolved 2026-12-27, version 1."
     return (
-        f"{prefix}/resources/platforms/{name}.yaml:9 {image} {old} ok\n"
-        f"{prefix}/resources/platforms/{name}.yaml:9 {image} upstream has {new} ({digest_type}, version 1.2.3){suffix}\n"
+        "kind: Platform\n"
+        "metadata:\n"
+        f"  name: {name}\n"
+        "spec:\n"
+        "  bootc:\n"
+        f"    image: {image}\n"
+        f"    {comment}\n"
+        f"    digest: {digest}\n"
+        "  distribution:\n"
+        "    redistributable: true\n"
+    )
+
+
+def scalar_artifact(
+    version: str = "0.27.0",
+    url: str = "https://example.test/deskos-0.27.0",
+    sha: str = "a" * 64,
+) -> str:
+    return (
+        "kind: BinaryArtifact\n"
+        "metadata:\n"
+        "  name: deskos\n"
+        "spec:\n"
+        f"  version: {version}\n"
+        "  source:\n"
+        f"    url: {url}\n"
+        f"    sha256: {sha}\n"
+    )
+
+
+def exception_record(image: str = "quay.io/test/foo:1", digest: str = OLDD) -> str:
+    return (
+        "{\n"
+        '  "owner": "owner",\n'
+        '  "base": {\n'
+        f'    "image": "{image}",\n'
+        f'    "digest": "{digest}"\n'
+        "  },\n"
+        '  "exceptions": [{"reason": "keeps the base"}]\n'
+        "}\n"
     )
 
 
@@ -263,17 +371,27 @@ class TypedPlatformData(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_json(plan_json("foo", "quay.io/test/foo:1", OLDD, ["alpha"]))
 
-    def test_track_output_parses_real_line_shape(self) -> None:
-        text = track_move("centos-stream-10", "quay.io/centos-bootc/centos-bootc:stream10", OLDD, NEWD)
-        moves = tool.track_moves_from_output(text)
-        self.assertEqual(moves, [tool.TrackMove("centos-stream-10", OLDD, NEWD, "index")])
-        rhel = track_move("rhel-10", "registry.redhat.io/rhel10/rhel-bootc:10.3", OLDD, NEWD, "linux/amd64", marker=True)
-        self.assertEqual(tool.track_moves_from_output(rhel), [tool.TrackMove("rhel-10", OLDD, NEWD, "linux/amd64")])
-        self.assertEqual(tool.track_moves_from_output("unrelated"), [])
-        with self.assertRaises(ValueError):
-            tool.track_moves_from_output(text.splitlines()[1] + "\n")
-        with self.assertRaises(ValueError):
-            tool.track_moves_from_output(text + track_move("centos-stream-10", "quay.io/centos-bootc/centos-bootc:stream10", OLDD, OLDD))
+    def test_moves_json_is_required_and_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            with self.assertRaises(ValueError):
+                tool.load_moves(root, root / "missing.json")
+            empty = root / "empty.json"
+            empty.write_text("", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                tool.load_moves(root, empty)
+            bad = root / "bad.json"
+            bad.write_text(json.dumps([{"kind": "platform", "file": "../x.yaml", "name": "x"}]))
+            with self.assertRaises(ValueError):
+                tool.load_moves(root, bad)
+            duplicate = root / "moves.json"
+            write_moves(duplicate, [platform_move(), platform_move()])
+            with self.assertRaises(ValueError):
+                tool.load_moves(root, duplicate)
+            ok = root / "good.json"
+            write_moves(ok, [platform_move(file=str(root / "resources/platforms/foo.yaml"))])
+            loaded = tool.load_moves(root, ok)
+            self.assertEqual(loaded[0].file, "resources/platforms/foo.yaml")
 
 
 class Exceptions(unittest.TestCase):
@@ -586,70 +704,106 @@ class Body(unittest.TestCase):
         self.assertIn("Measured 2026-10-20", lines[0][1])
 
 
-def write_fixture_root(root: pathlib.Path, platform: str, exception_path: str, exception_text: str) -> None:
-    (root / "resources/platforms/manifests").mkdir(parents=True)
-    (root / "resources/platforms" / f"{platform}.yaml").write_text(platform_prose(), encoding="utf-8")
-    (root / "resources/platforms/manifests" / f"{platform}.txt").write_text("alpha\n", encoding="utf-8")
-    (root / ".github/matrices").mkdir(parents=True)
-    record = root / exception_path
-    record.parent.mkdir(parents=True)
-    record.write_text(exception_text, encoding="utf-8")
-    (root / ".github/matrices/image-publish.json").write_text(json.dumps([
-        {"token": platform, "exceptions": exception_path}
-    ]), encoding="utf-8")
+def write_repo_file(root: pathlib.Path, rel: str, text: str) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
 
 
-def exception_text(image: str, digest: str) -> str:
-    return (
-        "{\r\n"
-        '  "owner": "owner",\r\n'
-        '  "base": {\r\n'
-        f'    "image": "{image}",\r\n'
-        f'    "digest": "{digest}"\r\n'
-        "  },\r\n"
-        '  "exceptions": [{"reason": "keeps ' + digest + '"}]\r\n'
-        "}\r\n"
+def setup_public_repo(root: pathlib.Path, platform: str = "foo") -> pathlib.Path:
+    write_repo_file(root, f"resources/platforms/{platform}.yaml", scalar_platform())
+    write_repo_file(root, f"resources/platforms/manifests/{platform}.txt", "alpha\n")
+    write_repo_file(root, f"tests/supply-chain/exceptions-{platform}.json", exception_record())
+    write_repo_file(
+        root,
+        ".github/matrices/image-publish.json",
+        json.dumps([{"token": platform, "exceptions": f"tests/supply-chain/exceptions-{platform}.json"}]),
     )
+    return root
 
 
 class Prepare(unittest.TestCase):
     def test_rhel_only_bump_skips_plan_and_marks_body(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            write_fixture_root(
-                root, "rhel-10", "tests/supply-chain/exceptions-foo.json", exception_text("quay.io/test/foo:1", OLDD)
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            init_git_repo(root)
+            image = "registry.redhat.io/rhel10/rhel-bootc:10.3"
+            write_repo_file(
+                root,
+                "resources/platforms/rhel-10.yaml",
+                scalar_platform(comment="# 10.3 linux/amd64, resolved 2026-12-24, version 10.3.", image=image, name="rhel-10"),
             )
-            (root / ".github/matrices/image-publish.json").write_text(json.dumps([
-                {"token": "centos-stream-10", "exceptions": "tests/supply-chain/exceptions-foo.json"}
-            ]), encoding="utf-8")
+            write_repo_file(root, ".github/matrices/image-publish.json", "[]")
+            commit_all(root)
+            write_repo_file(
+                root,
+                "resources/platforms/rhel-10.yaml",
+                scalar_platform(NEWD, "# 10.3 linux/amd64, resolved 2026-12-28, version 10.3.", image=image, name="rhel-10"),
+            )
+            moves = write_moves(
+                pathlib.Path(tmp) / "moves.json",
+                [platform_move("rhel-10", image, OLDD, NEWD, "linux/amd64", True, "resources/platforms/rhel-10.yaml")],
+            )
 
             def runner(command, cwd=None):
                 raise AssertionError(f"RHEL must not be planned or rendered: {command}")
 
-            output = root / "body.md"
-            changes, diffs, body = tool.prepare(
-                root,
-                "bin/deskosctl",
-                output,
-                runner,
-                track_output=track_move(
-                    "rhel-10", "registry.redhat.io/rhel10/rhel-bootc:10.3", OLDD, NEWD,
-                    "linux/amd64", marker=True,
-                ),
-            )
+            output = pathlib.Path(tmp) / "body.md"
+            changes, diffs, body = tool.prepare(root, "bin/deskosctl", moves, output, runner)
             body_text = output.read_text(encoding="utf-8")
         self.assertEqual(len(changes), 1)
         self.assertTrue(changes[0].needs_entitled)
+        self.assertEqual(changes[0].pin.image, image)
         self.assertEqual(diffs, {})
         self.assertIn(f"`{OLDD}` -> `{NEWD}` (`linux/amd64`) `needs-entitled-confirmation`", body_text)
         self.assertIn("No package manifest in Core.", body_text)
 
     def test_mixed_public_and_rhel_plans_only_the_public_platform(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            init_git_repo(root)
             image = "quay.io/centos-bootc/centos-bootc:stream10"
-            write_fixture_root(root, "centos-stream-10", "tests/supply-chain/exceptions-foo.json", exception_text(image, OLDD))
-            (root / "resources/platforms/rhel-10.yaml").write_text(platform_prose(), encoding="utf-8")
+            rhel_image = "registry.redhat.io/rhel10/rhel-bootc:10.3"
+            write_repo_file(
+                root, "resources/platforms/centos-stream-10.yaml",
+                scalar_platform(comment="# stream10 index, resolved 2026-12-27, version 10.", image=image, name="centos-stream-10"),
+            )
+            write_repo_file(root, "resources/platforms/manifests/centos-stream-10.txt", "alpha\n")
+            write_repo_file(root, "tests/supply-chain/exceptions-foo.json", exception_record(image))
+            write_repo_file(
+                root, "resources/platforms/rhel-10.yaml",
+                scalar_platform(comment="# 10.3 linux/amd64, resolved 2026-12-24, version 10.3.", image=rhel_image, name="rhel-10"),
+            )
+            write_repo_file(
+                root,
+                ".github/matrices/image-publish.json",
+                json.dumps([{"token": "centos-stream-10", "exceptions": "tests/supply-chain/exceptions-foo.json"}]),
+            )
+            commit_all(root)
+            write_repo_file(
+                root,
+                "resources/platforms/centos-stream-10.yaml",
+                scalar_platform(
+                    NEWD, "# stream10 index, resolved 2026-12-28, version 10.1.", image=image, name="centos-stream-10"
+                ),
+            )
+            write_repo_file(
+                root,
+                "resources/platforms/rhel-10.yaml",
+                scalar_platform(NEWD, "# 10.3 linux/amd64, resolved 2026-12-28, version 10.3.", image=rhel_image, name="rhel-10"),
+            )
+            moves = write_moves(
+                pathlib.Path(tmp) / "moves.json",
+                [
+                    platform_move("centos-stream-10", image, OLDD, NEWD, file="resources/platforms/centos-stream-10.yaml"),
+                    platform_move(
+                        "rhel-10", rhel_image, OLDD, NEWD, "linux/amd64", True,
+                        "resources/platforms/rhel-10.yaml",
+                    ),
+                ],
+            )
             plan_calls = []
             container = CONTAINERFILE.replace("quay.io/test/foo:1", image).replace("NEWDIGEST", NEWD)
 
@@ -679,29 +833,16 @@ class Prepare(unittest.TestCase):
                     return completed()
                 raise AssertionError(command)
 
-            output = root / "body.md"
-            changes, diffs, _ = tool.prepare(
-                root,
-                "bin/deskosctl",
-                output,
-                runner,
-                track_output=(
-                    track_move("centos-stream-10", image, OLDD, NEWD)
-                    + track_move(
-                        "rhel-10", "registry.redhat.io/rhel10/rhel-bootc:10.3", OLDD, NEWD,
-                        "linux/amd64", marker=True,
-                    )
-                ),
-            )
+            output = pathlib.Path(tmp) / "body.md"
+            changes, diffs, _ = tool.prepare(root, "bin/deskosctl", moves, output, runner)
             body_text = output.read_text(encoding="utf-8")
             manifest_after = (root / "resources/platforms/manifests/centos-stream-10.txt").read_text(encoding="utf-8")
-            record_after = (root / "tests/supply-chain/exceptions-foo.json").read_bytes().decode("utf-8")
+            record_after = (root / "tests/supply-chain/exceptions-foo.json").read_text(encoding="utf-8")
 
         self.assertEqual(len(plan_calls), 1)
         self.assertEqual([change.pin.name for change in changes], ["centos-stream-10", "rhel-10"])
         self.assertEqual(diffs["centos-stream-10"], (["charlie"], []))
         self.assertEqual(manifest_after, "alpha\ncharlie\n")
-        self.assertIn("\r\n", record_after)
         self.assertIn(f'"digest": "{NEWD}"', record_after)
         self.assertIn("needs-entitled-confirmation", body_text)
         self.assertIn("centos-stream-10", body_text)
@@ -709,39 +850,40 @@ class Prepare(unittest.TestCase):
 
     def test_public_plan_digest_mismatch_fails_without_writing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            image = "quay.io/centos-bootc/centos-bootc:stream10"
-            write_fixture_root(root, "centos-stream-10", "tests/supply-chain/exceptions-foo.json", exception_text(image, OLDD))
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            init_git_repo(root)
+            setup_public_repo(root)
+            commit_all(root)
+            write_repo_file(root, "resources/platforms/foo.yaml", scalar_platform(NEWD))
+            moves = write_moves(pathlib.Path(tmp) / "moves.json", [platform_move()])
 
             def runner(command, cwd=None):
                 if command[1] == "plan":
-                    return completed(stdout=plan_json("centos-stream-10", image, OLDD, ["alpha"]))
+                    return completed(stdout=plan_json("foo", "quay.io/test/foo:1", OLDD, ["alpha"]))
                 raise AssertionError(command)
 
             with self.assertRaises(ValueError):
-                tool.prepare(
-                    root,
-                    "bin/deskosctl",
-                    runner=runner,
-                    track_output=track_move("centos-stream-10", image, OLDD, NEWD),
-                )
-            manifest_after = (root / "resources/platforms/manifests/centos-stream-10.txt").read_text(encoding="utf-8")
+                tool.prepare(root, "bin/deskosctl", moves, runner=runner)
+            manifest_after = (root / "resources/platforms/manifests/foo.txt").read_text(encoding="utf-8")
         self.assertEqual(manifest_after, "alpha\n")
 
     def test_exception_failure_after_manifest_build_keeps_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            image = "quay.io/centos-bootc/centos-bootc:stream10"
-            write_fixture_root(
-                root, "centos-stream-10", "tests/supply-chain/exceptions-foo.json",
-                exception_text(image, "sha256:" + "c" * 64),
-            )
-            container = CONTAINERFILE.replace("quay.io/test/foo:1", image).replace("NEWDIGEST", NEWD)
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            init_git_repo(root)
+            setup_public_repo(root)
+            write_repo_file(root, "tests/supply-chain/exceptions-foo.json", exception_record(digest="sha256:" + "c" * 64))
+            commit_all(root)
+            write_repo_file(root, "resources/platforms/foo.yaml", scalar_platform(NEWD))
+            moves = write_moves(pathlib.Path(tmp) / "moves.json", [platform_move()])
+            container = CONTAINERFILE.replace("quay.io/test/foo:1", "quay.io/test/foo:1").replace("NEWDIGEST", NEWD)
 
             def runner(command, cwd=None):
                 if command[1] == "plan":
                     return completed(stdout=plan_json(
-                        "centos-stream-10", image, NEWD, ["alpha"], image_owned_dirs=["/opt", "/usr/local"]
+                        "foo", "quay.io/test/foo:1", NEWD, ["alpha"], image_owned_dirs=["/opt", "/usr/local"]
                     ))
                 if command[1] == "render":
                     out = pathlib.Path(command[command.index("--output") + 1])
@@ -762,14 +904,365 @@ class Prepare(unittest.TestCase):
                 raise AssertionError(command)
 
             with self.assertRaises(ValueError):
-                tool.prepare(
-                    root,
-                    "bin/deskosctl",
-                    runner=runner,
-                    track_output=track_move("centos-stream-10", image, OLDD, NEWD),
-                )
-            manifest_after = (root / "resources/platforms/manifests/centos-stream-10.txt").read_text(encoding="utf-8")
+                tool.prepare(root, "bin/deskosctl", moves, runner=runner)
+            manifest_after = (root / "resources/platforms/manifests/foo.txt").read_text(encoding="utf-8")
         self.assertEqual(manifest_after, "alpha\n")
+
+    def test_version_with_parentheses_and_checkout_path_with_spaces(self) -> None:
+        with tempfile.TemporaryDirectory() as base:
+            root = pathlib.Path(base) / "checkout with spaces"
+            root.mkdir()
+            init_git_repo(root)
+            image = "quay.io/test/foo:45"
+            setup_public_repo(root)
+            write_repo_file(root, "resources/platforms/foo.yaml", scalar_platform(image=image))
+            write_repo_file(root, "tests/supply-chain/exceptions-foo.json", exception_record(image))
+            commit_all(root)
+            write_repo_file(
+                root,
+                "resources/platforms/foo.yaml",
+                scalar_platform(NEWD, "# 45 index, resolved 2026-12-28, version 45 (stable).", image=image),
+            )
+            moves = write_moves(
+                pathlib.Path(base) / "moves with spaces.json",
+                [platform_move("foo", image, OLDD, NEWD, file="resources/platforms/foo.yaml")],
+            )
+            container = CONTAINERFILE.replace("quay.io/test/foo:1", image).replace("NEWDIGEST", NEWD)
+
+            def runner(command, cwd=None):
+                if command[1] == "plan":
+                    return completed(stdout=plan_json(
+                        "foo", image, NEWD, ["alpha"], image_owned_dirs=["/opt", "/usr/local"]
+                    ))
+                if command[1] == "render":
+                    out = pathlib.Path(command[command.index("--output") + 1])
+                    out.mkdir(parents=True)
+                    (out / "Containerfile").write_text(container, encoding="utf-8")
+                    return completed()
+                if command[:3] == ["sudo", "podman", "pull"]:
+                    return completed()
+                if command[:3] == ["sudo", "podman", "build"]:
+                    return completed()
+                if command[:3] == ["sudo", "podman", "create"]:
+                    return completed(stdout="cid\n")
+                if command[:3] == ["sudo", "podman", "cp"]:
+                    pathlib.Path(command[4]).write_text("alpha\n", encoding="utf-8")
+                    return completed()
+                if command[:3] == ["sudo", "podman", "rm"]:
+                    return completed()
+                raise AssertionError(command)
+
+            output = pathlib.Path(base) / "body with spaces.md"
+            changes, diffs, body = tool.prepare(root, "bin/deskosctl", moves, output, runner)
+            record_after = (root / "tests/supply-chain/exceptions-foo.json").read_text(encoding="utf-8")
+            platform_after = (root / "resources/platforms/foo.yaml").read_text(encoding="utf-8")
+        self.assertEqual(len(changes), 1)
+        self.assertIn(f'"digest": "{NEWD}"', record_after)
+        self.assertEqual(diffs["foo"], ([], []))
+        self.assertIn("# 45 index, resolved 2026-12-28, version 45 (stable).", platform_after)
+
+    def test_extension_only_edits_are_accepted_without_plan_or_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            init_git_repo(root)
+            old = (
+                "kind: Platform\n"
+                "metadata:\n"
+                "  name: foo\n"
+                "spec:\n"
+                "  bootc:\n"
+                "    image: quay.io/test/foo:1\n"
+                "    # 1 index, resolved 2026-12-27, version 1.\n"
+                f"    digest: {OLDD}\n"
+                "  gnome:\n"
+                "    extensions:\n"
+                "      - name: dash-to-dock\n"
+                "        uuid: dash-to-dock@test\n"
+                "        source:\n"
+                '          version: "111"\n'
+                "          url: https://example.test/dash-111.zip\n"
+                f"          sha256: {'1' * 64}\n"
+            )
+            new = (
+                old.replace('version: "111"', 'version: "112"')
+                .replace("dash-111.zip", "dash-112.zip")
+                .replace("1" * 64, "2" * 64)
+            )
+            write_repo_file(root, "resources/platforms/foo.yaml", old)
+            write_repo_file(root, "resources/platforms/manifests/foo.txt", "alpha\n")
+            write_repo_file(root, "tests/supply-chain/exceptions-foo.json", exception_record())
+            write_repo_file(
+                root,
+                ".github/matrices/image-publish.json",
+                json.dumps([{"token": "foo", "exceptions": "tests/supply-chain/exceptions-foo.json"}]),
+            )
+            commit_all(root)
+            write_repo_file(root, "resources/platforms/foo.yaml", new)
+            moves = write_moves(
+                pathlib.Path(tmp) / "moves.json",
+                [artifact_move(
+                    "dash-to-dock@test",
+                    "resources/platforms/foo.yaml",
+                    "111",
+                    "112",
+                    "https://example.test/dash-111.zip",
+                    "https://example.test/dash-112.zip",
+                    "1" * 64,
+                    "2" * 64,
+                )],
+            )
+
+            def runner(command, cwd=None):
+                raise AssertionError(f"extension-only bump must not plan or build: {command}")
+
+            output = pathlib.Path(tmp) / "body.md"
+            changes, diffs, body = tool.prepare(root, "bin/deskosctl", moves, output, runner)
+            body_text = output.read_text(encoding="utf-8")
+            manifest_after = (root / "resources/platforms/manifests/foo.txt").read_text(encoding="utf-8")
+            record_after = (root / "tests/supply-chain/exceptions-foo.json").read_text(encoding="utf-8")
+        self.assertEqual(changes, [])
+        self.assertEqual(diffs, {})
+        self.assertEqual(manifest_after, "alpha\n")
+        self.assertEqual(record_after, exception_record())
+        self.assertIn("## Moved artifact pins", body_text)
+        self.assertIn("dash-to-dock@test", body_text)
+        self.assertIn("`111` -> `112`", body_text)
+
+    def test_missing_or_inconsistent_moves_fail_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            init_git_repo(root)
+            setup_public_repo(root)
+            commit_all(root)
+            write_repo_file(root, "resources/platforms/foo.yaml", scalar_platform(NEWD))
+            with self.assertRaises(ValueError):
+                tool.prepare(root, "bin/deskosctl", pathlib.Path(tmp) / "absent.json")
+            for bad_move in (
+                platform_move(new="sha256:" + "d" * 64),
+                platform_move(image="quay.io/other/foo:1"),
+            ):
+                moves = write_moves(pathlib.Path(tmp) / "moves.json", [bad_move])
+                with self.assertRaises(ValueError):
+                    tool.prepare(root, "bin/deskosctl", moves, runner=lambda command, cwd=None: (_ for _ in ()).throw(AssertionError(command)))
+            empty = write_moves(pathlib.Path(tmp) / "empty-moves.json", [])
+            with self.assertRaises(ValueError):
+                tool.prepare(root, "bin/deskosctl", empty)
+
+
+def repo_with_changes(root: pathlib.Path) -> pathlib.Path:
+    init_git_repo(root)
+    write_repo_file(root, "resources/platforms/foo.yaml", scalar_platform())
+    write_repo_file(root, "resources/software/deskos.yaml", scalar_artifact())
+    write_repo_file(root, "resources/platforms/manifests/foo.txt", "alpha\n")
+    write_repo_file(root, "tests/supply-chain/exceptions-foo.json", exception_record())
+    write_repo_file(root, "internal/compiler/testdata/golden/foo.txt", "golden\n")
+    write_repo_file(root, "resources/workstations/deskos-core-foo.yaml", "workstation\n")
+    write_repo_file(root, "resources/workstations/deskos-core-fedora-45.yaml", "workstation\n")
+    write_repo_file(root, "README.md", "readme\n")
+    write_repo_file(
+        root,
+        ".github/matrices/image-publish.json",
+        json.dumps([{"token": "foo", "exceptions": "tests/supply-chain/exceptions-foo.json"}]),
+    )
+    commit_all(root)
+    return root
+
+
+class Validation(unittest.TestCase):
+    def validate(self, root: pathlib.Path, moves: list[dict], changes: dict[str, tuple[str, str]]) -> None:
+        moves_path = write_moves(root.parent / "moves.json", moves)
+        tool.validate_full_changes(root, tool.load_moves(root, moves_path), changes)
+
+    def base_changes(self, moves: list[dict], **extra: tuple[str, str]) -> dict[str, tuple[str, str]]:
+        changes: dict[str, tuple[str, str]] = {}
+        for move in moves:
+            if move["kind"] == "platform":
+                changes[move["file"]] = (
+                    scalar_platform(move["old_value"]).replace("quay.io/test/foo:1", move["image"]),
+                    scalar_platform(move["new_value"]).replace("quay.io/test/foo:1", move["image"]),
+                )
+            else:
+                changes[move["file"]] = (
+                    scalar_artifact(move["old_value"], move["old_url"], move["old_sha256"]),
+                    scalar_artifact(move["new_value"], move["new_url"], move["new_sha256"]),
+                )
+        changes.update(extra)
+        return changes
+
+    def test_platform_artifact_manifest_exception_and_golden_changes_validate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = repo_with_changes(pathlib.Path(tmp) / "repo")
+            moves = [platform_move(), artifact_move()]
+            changes = self.base_changes(
+                moves,
+                **{
+                    "resources/platforms/manifests/foo.txt": ("alpha\n", "alpha\nbeta\n"),
+                    "tests/supply-chain/exceptions-foo.json": (
+                        exception_record(),
+                        exception_record(digest=NEWD),
+                    ),
+                    "internal/compiler/testdata/golden/foo.txt": ("golden\n", "golden new\n"),
+                },
+            )
+            self.validate(root, moves, changes)
+
+    def test_version_with_parentheses_in_generated_comment_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = repo_with_changes(pathlib.Path(tmp) / "repo")
+            image = "quay.io/test/foo:45"
+            moves = [platform_move("foo", image)]
+            changes = self.base_changes(moves)
+            changes["resources/platforms/foo.yaml"] = (
+                scalar_platform(image=image),
+                scalar_platform(NEWD, "# 45 index, resolved 2026-12-28, version 45 (stable).", image=image),
+            )
+            changes["tests/supply-chain/exceptions-foo.json"] = (
+                exception_record(image),
+                exception_record(image, NEWD),
+            )
+            self.validate(root, moves, changes)
+
+    def test_extra_scalar_change_or_missing_extra_move_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = repo_with_changes(pathlib.Path(tmp) / "repo")
+            moves = [platform_move()]
+            good = self.base_changes(moves)
+            bad_platform = good["resources/platforms/foo.yaml"][1].replace(
+                "    redistributable: true\n", "    redistributable: false\n"
+            )
+            with self.assertRaises(ValueError):
+                self.validate(root, moves, {**good, "resources/platforms/foo.yaml": (good["resources/platforms/foo.yaml"][0], bad_platform)})
+            with self.assertRaises(ValueError):
+                self.validate(root, moves, {})
+            with self.assertRaises(ValueError):
+                self.validate(root, [], good)
+            wrong_comment = good["resources/platforms/foo.yaml"][1].replace("index", "linux/amd64")
+            with self.assertRaises(ValueError):
+                self.validate(root, moves, {**good, "resources/platforms/foo.yaml": (good["resources/platforms/foo.yaml"][0], wrong_comment)})
+            wrong_image = good["resources/platforms/foo.yaml"][1].replace("quay.io/test/foo:1", "quay.io/test/foo:2")
+            two_moves = [platform_move(image="quay.io/test/foo:1")]
+            with self.assertRaises(ValueError):
+                self.validate(root, two_moves, {**good, "resources/platforms/foo.yaml": (good["resources/platforms/foo.yaml"][0], wrong_image)})
+
+    def test_manifest_and_exception_scope_is_restricted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = repo_with_changes(pathlib.Path(tmp) / "repo")
+            moves = [platform_move()]
+            good = self.base_changes(moves)
+            with self.assertRaises(ValueError):
+                self.validate(root, moves, {**good, "resources/platforms/manifests/other.txt": ("a\n", "b\n")})
+            with self.assertRaises(ValueError):
+                self.validate(root, moves, {path: value for path, value in good.items() if path != "tests/supply-chain/exceptions-foo.json"})
+            reason_changed = exception_record(digest=NEWD).replace("keeps the base", "new reason")
+            with self.assertRaises(ValueError):
+                self.validate(root, moves, {**good, "tests/supply-chain/exceptions-foo.json": (exception_record(), reason_changed)})
+            with self.assertRaises(ValueError):
+                self.validate(root, moves, {**good, "tests/supply-chain/exceptions-other.json": (exception_record(), exception_record(digest=NEWD))})
+
+    def test_extension_only_change_validates_without_platform_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = repo_with_changes(pathlib.Path(tmp) / "repo")
+            old = (
+                "kind: Platform\n"
+                "metadata:\n"
+                "  name: foo\n"
+                "spec:\n"
+                "  bootc:\n"
+                "    image: quay.io/test/foo:1\n"
+                "    # 1 index, resolved 2026-12-27, version 1.\n"
+                f"    digest: {OLDD}\n"
+                "  gnome:\n"
+                "    extensions:\n"
+                "      - name: dash-to-dock\n"
+                "        uuid: dash-to-dock@test\n"
+                "        source:\n"
+                '          version: "111"\n'
+                "          url: https://example.test/dash-111.zip\n"
+                f"          sha256: {'1' * 64}\n"
+            )
+            new = old.replace('version: "111"', 'version: "112"').replace("dash-111.zip", "dash-112.zip").replace("1" * 64, "2" * 64)
+            move = artifact_move(
+                "dash-to-dock@test", "resources/platforms/foo.yaml", "111", "112",
+                "https://example.test/dash-111.zip", "https://example.test/dash-112.zip",
+                "1" * 64, "2" * 64,
+            )
+            self.validate(root, [move], {"resources/platforms/foo.yaml": (old, new)})
+
+    def test_patch_validation_rejects_additions_modes_and_unrelated_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = repo_with_changes(pathlib.Path(tmp) / "repo")
+            patch = pathlib.Path(tmp) / "patch.diff"
+            moves = [platform_move()]
+
+            def produce(mutate) -> None:
+                mutate()
+                subprocess.run(["git", "-C", str(root), "add", "-N", "."], check=True)
+                patch.write_bytes(subprocess.check_output(["git", "-C", str(root), "diff", "--binary", "HEAD"]))
+                subprocess.run(["git", "-C", str(root), "reset", "-q", "HEAD"], check=True)
+                subprocess.run(["git", "-C", str(root), "checkout", "--", "."], check=True)
+                subprocess.run(["git", "-C", str(root), "clean", "-fdxq"], check=True)
+
+            def apply_platform():
+                write_repo_file(root, "resources/platforms/foo.yaml", scalar_platform(NEWD))
+                write_repo_file(root, "resources/platforms/manifests/foo.txt", "alpha\nbeta\n")
+                write_repo_file(root, "tests/supply-chain/exceptions-foo.json", exception_record(digest=NEWD))
+
+            produce(apply_platform)
+            changes = tool.load_patch_changes(root, patch)
+            moves_path = write_moves(pathlib.Path(tmp) / "moves.json", moves)
+            tool.validate_full_changes(root, tool.load_moves(root, moves_path), changes)
+
+            produce(lambda: write_repo_file(root, "resources/platforms/manifests/new.txt", "x\n"))
+            with self.assertRaises(ValueError):
+                tool.load_patch_changes(root, patch)
+
+            def add_golden():
+                write_repo_file(root, "internal/compiler/testdata/golden/new.txt", "new\n")
+
+            produce(add_golden)
+            with self.assertRaises(ValueError):
+                tool.load_patch_changes(root, patch)
+
+            def chmod_manifest():
+                (root / "resources/platforms/manifests/foo.txt").chmod(0o755)
+
+            produce(chmod_manifest)
+            with self.assertRaises(ValueError):
+                tool.load_patch_changes(root, patch)
+
+            produce(lambda: write_repo_file(root, "README.md", "changed\n"))
+            changes = tool.load_patch_changes(root, patch)
+            with self.assertRaises(ValueError):
+                tool.validate_full_changes(root, tool.load_moves(root, moves_path), changes)
+
+            produce(lambda: write_repo_file(root, "resources/workstations/deskos-core-foo.yaml", "changed\n"))
+            changes = tool.load_patch_changes(root, patch)
+            with self.assertRaises(ValueError):
+                tool.validate_full_changes(root, tool.load_moves(root, moves_path), changes)
+
+            produce(apply_platform)
+            (root / "untracked.txt").write_text("x\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                tool.load_patch_changes(root, patch)
+            (root / "untracked.txt").unlink()
+
+
+class WorkflowPolicy(unittest.TestCase):
+    def test_workflow_uses_moves_json_validator_status_and_schedule_opt_in(self) -> None:
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("--moves-out", text)
+        self.assertIn("--moves \"$RUNNER_TEMP/track-artifact/moves.json\"", text)
+        self.assertIn("validate --root . --moves", text)
+        self.assertNotIn("/activity?ref=", text)
+        self.assertNotIn("gh api user", text)
+        self.assertIn("deskos-track/published", text)
+        self.assertIn("statuses: write", text)
+        self.assertIn("target_url", text)
+        self.assertIn("vars.TRACK_PUBLISH == 'true'", text)
+        self.assertGreaterEqual(text.count("vars.TRACK_PUBLISH == 'true'"), 2)
+        self.assertIn("fetch-depth: 0", text)
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "bash and jq required")
@@ -785,39 +1278,57 @@ class PublishBranch(unittest.TestCase):
         self.log = self.root / "gh.log"
         self.prs = self.root / "prs.json"
         self.prs.write_text("[]", encoding="utf-8")
-        self.activity = self.root / "activity.json"
-        self.activity.write_text("[]", encoding="utf-8")
+        self.statuses = self.root / "statuses.json"
+        self.statuses.write_text("[]", encoding="utf-8")
+        self.runinfo = self.root / "run.json"
+        self.runinfo.write_text(json.dumps({
+            "path": ".github/workflows/track.yml",
+            "head_branch": "main",
+            "event": "schedule",
+        }), encoding="utf-8")
         gh = self.fakebin / "gh"
         gh.write_text(
             "#!/bin/sh\n"
-            'case "$1 $2" in\n'
-            '  "auth setup-git") exit 0 ;;\n'
-            '  "pr list") cat "$FAKE_PRS" ;;\n'
-            '  "pr create") echo "CREATE $*" >> "$FAKE_LOG" ;;\n'
-            '  "pr edit") echo "EDIT $3" >> "$FAKE_LOG" ;;\n'
-            '  "api user") echo "$FAKE_LOGIN" ;;\n'
-            '  "api repos/"*) cat "$FAKE_ACTIVITY" ;;\n'
-            '  *) echo "unexpected gh $*" >&2; exit 1 ;;\n'
-            "esac\n"
+            "set -eu\n"
+            "if [ \"$1\" = auth ] && [ \"$2\" = setup-git ]; then exit 0; fi\n"
+            "if [ \"$1\" = pr ] && [ \"$2\" = list ]; then cat \"$FAKE_PRS\"; exit 0; fi\n"
+            "if [ \"$1\" = pr ] && [ \"$2\" = create ]; then echo \"CREATE $*\" >> \"$FAKE_LOG\"; exit 0; fi\n"
+            "if [ \"$1\" = pr ] && [ \"$2\" = edit ]; then echo \"EDIT $3\" >> \"$FAKE_LOG\"; exit 0; fi\n"
+            "if [ \"$1\" = api ] && [ \"$2\" = --method ] && [ \"$3\" = POST ]; then\n"
+            "  endpoint=\"$4\"; shift 4; context=\"\"; target=\"\"; state=\"\"\n"
+            "  while [ $# -gt 0 ]; do\n"
+            "    if [ \"$1\" = -f ]; then pair=\"$2\"; shift 2; else shift; continue; fi\n"
+            "    case \"$pair\" in\n"
+            "      context=*) context=\"${pair#context=}\" ;;\n"
+            "      target_url=*) target=\"${pair#target_url=}\" ;;\n"
+            "      state=*) state=\"${pair#state=}\" ;;\n"
+            "    esac\n"
+            "  done\n"
+            "  sha=\"${endpoint##*/}\"\n"
+            "  echo \"STATUS $sha $state $context $target\" >> \"$FAKE_LOG\"\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [ \"$1\" = api ]; then\n"
+            "  case \"$2\" in\n"
+            "    *\"/commits/\"*) cat \"$FAKE_STATUSES\" ;;\n"
+            "    *\"/actions/runs/\"*) cat \"$FAKE_RUN\" ;;\n"
+            "    *) echo \"unexpected gh api $2\" >&2; exit 1 ;;\n"
+            "  esac\n"
+            "  exit 0\n"
+            "fi\n"
+            "echo \"unexpected gh $*\" >&2\n"
+            "exit 1\n"
         )
         gh.chmod(0o755)
         subprocess.run(["git", "init", "--bare", "-q", str(self.remote)], check=True)
         subprocess.run(["git", "clone", "-q", str(self.remote), str(self.work)], check=True)
         self.git("config", "user.name", "Human")
         self.git("config", "user.email", "human@example.test")
-        (self.work / "README.md").write_text("readme\n", encoding="utf-8")
-        (self.work / "resources/software").mkdir(parents=True)
-        (self.work / "resources/software/deskos.yaml").write_text("artifact old\n", encoding="utf-8")
-        (self.work / "resources/platforms").mkdir(parents=True)
-        (self.work / "resources/platforms/foo.yaml").write_text("old pin\n", encoding="utf-8")
-        (self.work / "resources/platforms/manifests").mkdir(parents=True)
-        (self.work / "resources/platforms/manifests/foo.txt").write_text("alpha\n", encoding="utf-8")
-        (self.work / "tests/supply-chain").mkdir(parents=True)
-        (self.work / "tests/supply-chain/exceptions-foo.json").write_text("{}\n", encoding="utf-8")
-        (self.work / "internal/compiler/testdata/golden").mkdir(parents=True)
-        (self.work / "internal/compiler/testdata/golden/foo.txt").write_text("golden\n", encoding="utf-8")
-        self.git("add", ".")
-        self.git("commit", "-qm", "main")
+        repo_with_changes(self.work)
+        (self.work / "tools").mkdir()
+        shutil.copy2(TOOL, self.work / "tools/track-bump.py")
+        self.git("add", "tools/track-bump.py")
+        self.git("commit", "-qm", "copy validator")
         self.git("branch", "-M", "main")
         self.git("push", "-q", "origin", "main")
         subprocess.run(["git", "-C", str(self.remote), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
@@ -825,7 +1336,9 @@ class PublishBranch(unittest.TestCase):
         self.artifact.mkdir()
         self.body = self.artifact / "body.md"
         self.body.write_text("body\n", encoding="utf-8")
+        self.moves = self.artifact / "moves.json"
         self.patch = self.artifact / "track.patch"
+        write_moves(self.moves, [platform_move()])
 
     def git(self, *args: str, cwd: pathlib.Path | None = None):
         return subprocess.run(
@@ -849,40 +1362,59 @@ class PublishBranch(unittest.TestCase):
         self.configure_human(path)
         return path
 
-    def make_patch(self, changes: dict[str, str], executable: set[str] | None = None) -> None:
-        executable = executable or set()
-        originally_missing = []
-        for relpath, content in changes.items():
-            path = self.work / relpath
-            if not path.exists():
-                originally_missing.append(relpath)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
-            if relpath in executable:
-                path.chmod(0o755)
-            if relpath in originally_missing:
-                self.git("add", "-N", "--", relpath)
-        self.patch.write_text(self.git("diff", "--binary", "HEAD").stdout, encoding="utf-8")
-        for relpath in originally_missing:
-            self.git("reset", "-q", "HEAD", "--", relpath)
-            (self.work / relpath).unlink()
-        for relpath in changes:
-            if relpath not in originally_missing:
-                self.git("checkout", "--", relpath)
+    def default_changes(self, digest: str = NEWD, include_manifest: bool = True, include_record: bool = True,
+                        include_golden: bool = False) -> dict[str, str]:
+        changes = {
+            "resources/platforms/foo.yaml": scalar_platform(digest),
+        }
+        if include_manifest:
+            changes["resources/platforms/manifests/foo.txt"] = "alpha\nbeta\n"
+        if include_record:
+            changes["tests/supply-chain/exceptions-foo.json"] = exception_record(digest=digest)
+        if include_golden:
+            changes["internal/compiler/testdata/golden/foo.txt"] = "golden new\n"
+        return changes
 
-    def run_publish(self):
+    def make_patch(self, moves: list[dict], changes: dict[str, str], extra_mutation=None) -> None:
+        self.git("fetch", "-q", "origin", "main")
+        self.git("checkout", "-qB", "main", "origin/main")
+        self.git("reset", "--hard", "-q", "origin/main")
+        try:
+            for relpath, content in changes.items():
+                path = self.work / relpath
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            if extra_mutation:
+                extra_mutation(self.work)
+            subprocess.run(["git", "-C", str(self.work), "add", "-N", "."], check=True)
+            self.patch.write_bytes(subprocess.check_output(["git", "-C", str(self.work), "diff", "--binary", "HEAD"]))
+            write_moves(self.moves, moves)
+        finally:
+            subprocess.run(["git", "-C", str(self.work), "reset", "-q", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(self.work), "checkout", "--", "."], check=True)
+            subprocess.run(["git", "-C", str(self.work), "clean", "-fdxq"], check=True)
+
+    def run_publish(self, extra_env: dict[str, str] | None = None):
         env = dict(os.environ)
         env.update({
             "PATH": str(self.fakebin) + os.pathsep + env.get("PATH", ""),
             "RUNNER_TEMP": str(self.root),
             "GITHUB_REPOSITORY": "deskosproject/deskos-core",
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_RUN_ID": "12345",
             "PR_TITLE": "chore(pins): track the checksum-pinned resources",
             "FAKE_PRS": str(self.prs),
             "FAKE_LOG": str(self.log),
-            "FAKE_LOGIN": "deskos-bot",
-            "FAKE_ACTIVITY": str(self.activity),
+            "FAKE_STATUSES": str(self.statuses),
+            "FAKE_RUN": str(self.runinfo),
             "GH_TOKEN": "test-token",
+            "STATUS_TOKEN": "status-token",
         })
+        if extra_env:
+            env.update(extra_env)
+        self.git("fetch", "-q", "origin", "main")
+        self.git("checkout", "-qB", "main", "origin/main")
+        self.git("reset", "--hard", "-q", "origin/main")
         return subprocess.run(
             ["bash", "-c", publish_script()],
             cwd=self.work,
@@ -899,11 +1431,6 @@ class PublishBranch(unittest.TestCase):
         )
         return result.stdout.strip() if result.returncode == 0 else ""
 
-    def set_activity(self, actor: str, after: str) -> None:
-        self.activity.write_text(json.dumps([
-            {"actor": {"login": actor}, "after": after, "timestamp": "2026-12-28T00:00:00Z"}
-        ]), encoding="utf-8")
-
     def open_prs(self, *numbers: int, title: str = "chore(pins): track the checksum-pinned resources") -> None:
         self.prs.write_text(json.dumps([
             {
@@ -918,78 +1445,131 @@ class PublishBranch(unittest.TestCase):
             for number in numbers
         ]), encoding="utf-8")
 
-    def test_absent_branch_creates_new_pr_with_allowlisted_commit(self) -> None:
-        self.make_patch({"resources/platforms/foo.yaml": "new pin\n", "tests/supply-chain/exceptions-foo.json": "{}\n"})
+    def set_status(self, *, creator: str = "github-actions[bot]", state: str = "success",
+                   target_url: str | None = None, path: str = ".github/workflows/track.yml",
+                   branch: str = "main", event: str = "schedule") -> None:
+        if target_url is None:
+            target_url = "https://github.com/deskosproject/deskos-core/actions/runs/777"
+        self.statuses.write_text(json.dumps([{
+            "context": "deskos-track/published",
+            "creator": {"login": creator},
+            "state": state,
+            "target_url": target_url,
+        }]), encoding="utf-8")
+        self.runinfo.write_text(json.dumps({"path": path, "head_branch": branch, "event": event}), encoding="utf-8")
+
+    def push_branch_commit(self, text: str = "human change\n") -> str:
+        other = self.secondary_clone("other")
+        self.git("checkout", "-qb", "track/pins", cwd=other)
+        (other / "resources/platforms/foo.yaml").write_text(text, encoding="utf-8")
+        self.git("commit", "-qam", "change on track/pins", cwd=other)
+        self.git("push", "-q", "origin", "track/pins", cwd=other)
+        return self.remote_sha()
+
+    def test_absent_branch_creates_pr_and_records_status(self) -> None:
+        self.make_patch([platform_move()], self.default_changes())
         result = self.run_publish()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         log = self.log.read_text(encoding="utf-8")
         self.assertIn("CREATE", log)
-        self.assertTrue(self.remote_sha())
+        sha = self.remote_sha()
+        self.assertIn(f"STATUS {sha} success deskos-track/published ", log)
+        self.assertIn("/actions/runs/12345", log)
         content = subprocess.check_output(
             ["git", "-C", str(self.remote), "show", "track/pins:resources/platforms/foo.yaml"], text=True
         )
-        self.assertEqual(content, "new pin\n")
+        self.assertIn(NEWD, content)
         commit = subprocess.check_output(
             ["git", "-C", str(self.remote), "log", "-1", "--format=%an|%ae|%cn|%ce", "track/pins"], text=True
         ).strip()
         self.assertEqual(commit, "deskos-track|track@deskos.org|deskos-track|track@deskos.org")
 
     def test_artifact_only_and_mixed_patches_are_allowed(self) -> None:
-        self.make_patch({"resources/software/deskos.yaml": "artifact new\n"})
+        artifact = artifact_move()
+        self.make_patch(
+            [artifact],
+            {"resources/software/deskos.yaml": scalar_artifact("0.28.0", "https://example.test/deskos-0.28.0", "b" * 64)},
+        )
         result = self.run_publish()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("CREATE", self.log.read_text(encoding="utf-8"))
-        content = subprocess.check_output(
-            ["git", "-C", str(self.remote), "show", "track/pins:resources/software/deskos.yaml"], text=True
-        )
-        self.assertEqual(content, "artifact new\n")
-
-    def test_mixed_artifact_and_platform_patch_is_allowed(self) -> None:
-        self.make_patch({
-            "resources/platforms/foo.yaml": "new pin\n",
-            "resources/software/deskos.yaml": "artifact new\n",
-            "resources/platforms/manifests/foo.txt": "alpha\nbeta\n",
-        })
-        result = self.run_publish()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        content = subprocess.check_output(
-            ["git", "-C", str(self.remote), "show", "track/pins:resources/software/deskos.yaml"], text=True
-        )
-        self.assertEqual(content, "artifact new\n")
-
-    def test_added_manifest_is_allowed_and_added_resource_yaml_is_rejected(self) -> None:
-        self.make_patch({"resources/platforms/manifests/new.txt": "pkg\n"})
-        result = self.run_publish()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(self.remote_sha())
-        self.make_patch({"resources/software/new.yaml": "new\n"})
-        self.git("push", "-q", "origin", "--delete", "track/pins", cwd=self.work)
+        self.git("push", "-q", "origin", "--delete", "track/pins")
         self.log.unlink(missing_ok=True)
+        changes = self.default_changes(include_golden=True)
+        changes["resources/software/deskos.yaml"] = scalar_artifact(
+            "0.28.0", "https://example.test/deskos-0.28.0", "b" * 64
+        )
+        self.make_patch([platform_move(), artifact], changes)
+        result = self.run_publish()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CREATE", self.log.read_text(encoding="utf-8"))
+
+    def test_added_manifest_and_golden_are_rejected(self) -> None:
+        self.make_patch(
+            [platform_move()],
+            {**self.default_changes(), "resources/platforms/manifests/new.txt": "pkg\n", "resources/software/new.yaml": "x\n"},
+        )
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("resource yaml addition", result.stdout + result.stderr)
+        self.assertIn("unsupported git status A", result.stdout + result.stderr)
+        self.assertFalse(self.remote_sha())
+        self.make_patch(
+            [platform_move()],
+            {**self.default_changes(), "internal/compiler/testdata/golden/new.txt": "x\n"},
+        )
+        result = self.run_publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.remote_sha())
 
-    def test_executable_addition_is_rejected(self) -> None:
-        self.make_patch({"resources/platforms/manifests/evil.txt": "x\n"}, executable={"resources/platforms/manifests/evil.txt"})
+    def test_unrelated_content_and_exception_reason_changes_are_rejected(self) -> None:
+        changes = self.default_changes()
+        changes["resources/workstations/deskos-core-fedora-45.yaml"] = "x\n"
+        self.make_patch([platform_move()], changes)
+        result = self.run_publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("outside the track allowlist", result.stdout + result.stderr)
+        self.assertFalse(self.remote_sha())
+
+        changes = self.default_changes()
+        changes["tests/supply-chain/exceptions-foo.json"] = exception_record(digest=NEWD).replace(
+            "keeps the base", "changed reason"
+        )
+        self.make_patch([platform_move()], changes)
+        result = self.run_publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exception change is not only base.digest", result.stdout + result.stderr)
+        self.assertFalse(self.remote_sha())
+
+    def test_executable_mode_change_is_rejected(self) -> None:
+        changes = self.default_changes()
+
+        def chmod(repo: pathlib.Path) -> None:
+            (repo / "resources/platforms/manifests/foo.txt").chmod(0o755)
+
+        self.make_patch([platform_move()], changes, extra_mutation=chmod)
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("non-regular mode", result.stdout + result.stderr)
         self.assertFalse(self.remote_sha())
 
     def test_missing_or_empty_artifact_file_is_rejected(self) -> None:
-        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        self.make_patch([platform_move()], self.default_changes())
         self.body.write_text("", encoding="utf-8")
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing or empty artifact file", result.stdout + result.stderr)
         self.assertFalse(self.log.exists())
+        self.moves.unlink()
+        result = self.run_publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing or empty artifact file", result.stdout + result.stderr)
 
     def test_untracked_file_is_rejected(self) -> None:
-        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        self.make_patch([platform_move()], self.default_changes())
         (self.work / "untracked.txt").write_text("unexpected\n", encoding="utf-8")
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("untracked files", result.stdout + result.stderr)
+        self.assertIn("untracked files are not supported", result.stdout + result.stderr)
         self.assertFalse(self.log.exists())
 
     def test_matching_fork_pr_does_not_block_or_receive_push(self) -> None:
@@ -1002,15 +1582,15 @@ class PublishBranch(unittest.TestCase):
             "headRepository": {"name": "deskos-core"},
             "isCrossRepository": True,
         }]), encoding="utf-8")
-        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        self.make_patch([platform_move()], self.default_changes())
         result = self.run_publish()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("CREATE", self.log.read_text(encoding="utf-8"))
         self.assertTrue(self.remote_sha())
 
     def test_multiple_matching_open_prs_fail(self) -> None:
         self.open_prs(1, 2)
-        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        self.make_patch([platform_move()], self.default_changes())
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("multiple open track pull requests", result.stdout + result.stderr)
@@ -1018,14 +1598,8 @@ class PublishBranch(unittest.TestCase):
         self.assertFalse(self.log.exists())
 
     def test_occupied_branch_without_pr_and_not_in_main_fails(self) -> None:
-        other = self.secondary_clone("other")
-        self.git("checkout", "-qb", "track/pins", cwd=other)
-        (other / "resources/platforms/foo.yaml").write_text("human\n", encoding="utf-8")
-        self.git("commit", "-qam", "human change", cwd=other)
-        self.git("push", "-q", "origin", "track/pins", cwd=other)
-        before = self.remote_sha()
-        self.set_activity("deskos-bot", before)
-        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        before = self.push_branch_commit()
+        self.make_patch([platform_move()], self.default_changes())
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("exists without an open pull request", result.stdout + result.stderr)
@@ -1034,91 +1608,132 @@ class PublishBranch(unittest.TestCase):
 
     def test_occupied_branch_tip_in_main_without_pr_is_reused(self) -> None:
         self.git("push", "-q", "origin", "HEAD:refs/heads/track/pins")
-        self.set_activity("deskos-bot", self.remote_sha())
-        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        self.make_patch([platform_move()], self.default_changes())
         result = self.run_publish()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("CREATE", self.log.read_text(encoding="utf-8"))
+        self.assertIn("STATUS ", self.log.read_text(encoding="utf-8"))
 
-    def test_activity_actor_mismatch_refuses_branch_and_body(self) -> None:
-        other = self.secondary_clone("other")
-        self.git("checkout", "-qb", "track/pins", cwd=other)
-        (other / "resources/platforms/foo.yaml").write_text("human\n", encoding="utf-8")
-        self.git("commit", "-qam", "human change", cwd=other)
-        self.git("push", "-q", "origin", "track/pins", cwd=other)
-        before = self.remote_sha()
-        self.set_activity("attacker", before)
+    def test_open_pr_rejects_missing_status_and_human_same_account_tip(self) -> None:
+        before = self.push_branch_commit()
         self.open_prs(5)
-        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        self.make_patch([platform_move()], self.default_changes())
+        self.statuses.write_text("[]", encoding="utf-8")
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("last activity actor is not the PAT login", result.stdout + result.stderr)
+        self.assertIn("no deskos-track/published status", result.stdout + result.stderr)
         self.assertEqual(self.remote_sha(), before)
         self.assertFalse(self.log.exists())
 
-    def test_activity_after_mismatch_refuses_branch_and_body(self) -> None:
-        self.git("push", "-q", "origin", "HEAD:refs/heads/track/pins")
-        self.set_activity("deskos-bot", OLDD)
+    def test_open_pr_rejects_status_from_other_creator(self) -> None:
+        before = self.push_branch_commit()
         self.open_prs(5)
-        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        self.set_status(creator="human")
+        self.make_patch([platform_move()], self.default_changes())
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("last activity after does not match remote sha", result.stdout + result.stderr)
+        self.assertIn("creator is not github-actions[bot]", result.stdout + result.stderr)
+        self.assertEqual(self.remote_sha(), before)
         self.assertFalse(self.log.exists())
 
-    def test_missing_activity_refuses_branch_and_body(self) -> None:
-        self.git("push", "-q", "origin", "HEAD:refs/heads/track/pins")
-        self.activity.write_text("[]", encoding="utf-8")
+    def test_open_pr_rejects_status_from_other_workflow(self) -> None:
+        before = self.push_branch_commit()
         self.open_prs(5)
-        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        self.set_status(path=".github/workflows/other.yml")
+        self.make_patch([platform_move()], self.default_changes())
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("no recorded activity", result.stdout + result.stderr)
+        self.assertIn("run is not track.yml", result.stdout + result.stderr)
+        self.assertEqual(self.remote_sha(), before)
         self.assertFalse(self.log.exists())
 
-    def test_equal_tree_skips_push_and_updates_body(self) -> None:
-        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+    def test_open_pr_rejects_status_from_other_branch_or_event(self) -> None:
+        before = self.push_branch_commit()
+        self.open_prs(5)
+        self.set_status(branch="feature")
+        self.make_patch([platform_move()], self.default_changes())
+        result = self.run_publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("run is not from main", result.stdout + result.stderr)
+        self.assertEqual(self.remote_sha(), before)
+        self.set_status(event="push")
+        result = self.run_publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("event is not schedule or workflow_dispatch", result.stdout + result.stderr)
+
+    def test_open_pr_with_valid_status_pushes_and_records_new_status(self) -> None:
+        before = self.push_branch_commit()
+        self.open_prs(5)
+        self.set_status(event="workflow_dispatch")
+        self.make_patch([platform_move()], self.default_changes())
+        result = self.run_publish()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        after = self.remote_sha()
+        self.assertNotEqual(after, before)
+        log = self.log.read_text(encoding="utf-8")
+        self.assertIn(f"STATUS {after} success deskos-track/published ", log)
+        self.assertIn("EDIT 5", log)
+        self.assertNotIn("CREATE", log)
+
+    def test_equal_tree_skips_push_and_updates_body_after_status_check(self) -> None:
+        self.make_patch([platform_move()], self.default_changes())
         other = self.secondary_clone("other")
         self.git("checkout", "-qb", "track/pins", cwd=other)
         subprocess.run(["git", "-C", str(other), "apply", "--binary", str(self.patch)], check=True)
         self.configure_bot(other)
-        self.git("add", "--", "resources/platforms/foo.yaml", cwd=other)
+        self.git("add", ".", cwd=other)
         self.git("commit", "-qm", "bot change", cwd=other)
         self.git("push", "-q", "origin", "track/pins", cwd=other)
         before = self.remote_sha()
-        self.set_activity("deskos-bot", before)
         self.open_prs(8)
+        self.set_status()
         result = self.run_publish()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.remote_sha(), before)
         log = self.log.read_text(encoding="utf-8")
         self.assertIn("EDIT 8", log)
         self.assertNotIn("CREATE", log)
+        self.assertNotIn("STATUS ", log)
+
+    def test_equal_tree_without_status_is_rejected(self) -> None:
+        self.make_patch([platform_move()], self.default_changes())
+        other = self.secondary_clone("other")
+        self.git("checkout", "-qb", "track/pins", cwd=other)
+        subprocess.run(["git", "-C", str(other), "apply", "--binary", str(self.patch)], check=True)
+        self.configure_bot(other)
+        self.git("add", ".", cwd=other)
+        self.git("commit", "-qm", "human change", cwd=other)
+        self.git("push", "-q", "origin", "track/pins", cwd=other)
+        self.open_prs(8)
+        result = self.run_publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no deskos-track/published status", result.stdout + result.stderr)
+        self.assertFalse(self.log.exists())
 
     def test_open_pr_with_renamed_title_still_matches_exact_head(self) -> None:
-        self.git("push", "-q", "origin", "HEAD:refs/heads/track/pins")
-        self.set_activity("deskos-bot", self.remote_sha())
+        before = self.push_branch_commit()
         self.open_prs(7, title="renamed pull request")
-        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        self.set_status()
+        self.make_patch([platform_move()], self.default_changes())
         result = self.run_publish()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         log = self.log.read_text(encoding="utf-8")
         self.assertIn("EDIT 7", log)
         self.assertNotIn("CREATE", log)
+        self.assertNotEqual(self.remote_sha(), before)
 
     def test_advanced_main_with_old_branch_tip_in_full_history(self) -> None:
         old_main = self.git("rev-parse", "HEAD").stdout.strip()
         self.git("push", "-q", "origin", "HEAD:refs/heads/track/pins")
-        self.set_activity("deskos-bot", old_main)
         other = self.secondary_clone("other")
         (other / "README.md").write_text("readme advanced\n", encoding="utf-8")
         self.git("commit", "-qam", "advance main", cwd=other)
         self.git("push", "-q", "origin", "main", cwd=other)
         self.git("fetch", "-q", "origin", "main", cwd=self.work)
         self.git("reset", "--hard", "FETCH_HEAD", cwd=self.work)
-        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        self.make_patch([platform_move()], self.default_changes())
         result = self.run_publish()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("CREATE", self.log.read_text(encoding="utf-8"))
 
     def test_old_merged_tip_is_reachable_in_full_history_not_shallow(self) -> None:
@@ -1148,7 +1763,7 @@ class PublishBranch(unittest.TestCase):
         self.assertIn("persist-credentials: false\n          fetch-depth: 0", text)
 
     def test_concurrent_branch_creation_is_rejected_by_empty_lease(self) -> None:
-        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        self.make_patch([platform_move()], self.default_changes())
         race = self.secondary_clone("race")
         real_git = shutil.which("git")
         wrapper = self.fakebin / "git"
@@ -1157,38 +1772,25 @@ class PublishBranch(unittest.TestCase):
             'for arg in "$@"; do\n'
             '  if [ "$arg" = "push" ]; then\n'
             '    "$REAL_GIT" -C "$RACE_REPO" push -q origin HEAD:refs/heads/track/pins\n'
-            '    break\n'
-            '  fi\n'
-            'done\n'
+            "    break\n"
+            "  fi\n"
+            "done\n"
             'exec "$REAL_GIT" "$@"\n'
         )
         wrapper.chmod(0o755)
-        env = dict(os.environ)
-        env.update({
-            "PATH": str(self.fakebin) + os.pathsep + env.get("PATH", ""),
-            "RUNNER_TEMP": str(self.root),
-            "GITHUB_REPOSITORY": "deskosproject/deskos-core",
-            "PR_TITLE": "chore(pins): track the checksum-pinned resources",
-            "FAKE_PRS": str(self.prs),
-            "FAKE_LOG": str(self.log),
-            "FAKE_LOGIN": "deskos-bot",
-            "FAKE_ACTIVITY": str(self.activity),
-            "GH_TOKEN": "test-token",
+        result = self.run_publish(extra_env={
             "REAL_GIT": real_git or "git",
             "RACE_REPO": str(race),
         })
-        result = subprocess.run(
-            ["bash", "-c", publish_script()], cwd=self.work, env=env, text=True, capture_output=True
-        )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("stale info", result.stdout + result.stderr)
         self.assertFalse(self.log.exists())
 
     def test_outside_allowlist_patch_is_rejected_before_apply(self) -> None:
-        self.make_patch({"README.md": "changed\n"})
+        self.make_patch([platform_move()], {**self.default_changes(), "README.md": "changed\n"})
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("outside track allowlist", result.stdout + result.stderr)
+        self.assertIn("outside the track allowlist", result.stdout + result.stderr)
         self.assertEqual((self.work / "README.md").read_text(encoding="utf-8"), "readme\n")
         self.assertFalse(self.log.exists())
 
