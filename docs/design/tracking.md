@@ -72,8 +72,8 @@ is required. Without a rule the pin is reported and not moved.
 For RHEL, the public catalog under `registry.access.redhat.com` is evidence for
 `registry.redhat.io`, not source truth. The lookup requires the exact published
 repository and tag, reads every page, and rejects conflicting digests. A changed
-digest is marked `needs-entitled-confirmation` until the DayTwo factory build
-confirms it against the entitled source.
+digest is marked `needs-entitled-confirmation` until a downstream
+organization's entitled build confirms it against the entitled source.
 
 `--write` rewrites the `digest:` scalar and one generated line immediately
 above it:

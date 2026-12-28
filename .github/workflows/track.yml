@@ -94,7 +94,7 @@ jobs:
           $confirmation
           \`\`\`
 
-          The DayTwo factory build must confirm it against the entitled source before merge."
+          A downstream organization's entitled build must confirm it before merge."
           fi
           gh pr create --base main --head "$branch" \
             --title "chore(pins): track the checksum-pinned resources" \
