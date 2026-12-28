@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -342,6 +343,11 @@ func TestApplyImageRejectsUnsupportedShapesWithoutWriting(t *testing.T) {
 			"kind: Platform\nspec:\n  bootc:\n    image: quay.io/test/repo:10\n    # 10 index, resolved 2026-12-24.\n    # Manual prose between marker and digest.\n    digest: " + oldDigest + "\n",
 			"not immediately above digest",
 		},
+		{
+			"displaced marker across outdented comment",
+			"kind: Platform\nspec:\n  bootc:\n    image: quay.io/centos-bootc/centos-bootc:stream10\n  # Operator note\n    # stream10 index, resolved 2026-12-27, version 10.\n    # Manual note\n    digest: " + oldDigest + "\n",
+			"not immediately above digest",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -393,5 +399,60 @@ func TestApplyImageRequiresVerifiedPin(t *testing.T) {
 	}
 	if got := readFile(t, path); got != before {
 		t.Fatalf("unverified pin changed the file:\n%s", got)
+	}
+}
+
+func TestApplyImageRejectsPinChangedOnSameLine(t *testing.T) {
+	oldDigest := dg("old")
+	newDigest := dg("new")
+	onDisk := dg("on-disk")
+	cases := []struct {
+		name string
+		body string
+		orig string
+		next string
+		want string
+	}{
+		{
+			"digest changed",
+			"kind: Platform\nspec:\n  bootc:\n    image: quay.io/test/repo:10\n    digest: " + oldDigest + "\n",
+			oldDigest,
+			onDisk,
+			"digest changed since it was verified",
+		},
+		{
+			"image changed",
+			"kind: Platform\nspec:\n  bootc:\n    image: quay.io/test/repo:10\n    digest: " + oldDigest + "\n",
+			"quay.io/test/repo:10",
+			"quay.io/test/repo:11",
+			"image changed since it was verified",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := write(t, t.TempDir(), "platform.yaml", tc.body)
+			pins, err := Find([]string{path})
+			if err != nil || len(pins) != 1 {
+				t.Fatalf("pins: %+v %v", pins, err)
+			}
+			changed := strings.Replace(tc.body, tc.orig, tc.next, 1)
+			if err := os.WriteFile(path, []byte(changed), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			r := Result{
+				Pin:              pins[0],
+				DigestOK:         true,
+				LatestDigest:     newDigest,
+				LatestDigestType: "index",
+				ResolvedOn:       "2026-12-28",
+			}
+			_, err = Apply([]Result{r})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+			if got := readFile(t, path); got != changed {
+				t.Fatalf("failed write changed the file:\n%s", got)
+			}
+		})
 	}
 }

@@ -521,6 +521,13 @@ type catalogResponse struct {
 	Total    int            `json:"total"`
 }
 
+type catalogEnvelope struct {
+	Data     []catalogImage `json:"data"`
+	Page     *int           `json:"page"`
+	PageSize *int           `json:"page_size"`
+	Total    *int           `json:"total"`
+}
+
 type catalogImage struct {
 	Architecture string            `json:"architecture"`
 	ImageID      string            `json:"image_id"`
@@ -556,6 +563,8 @@ func catalogImagesURL(repo string) string {
 
 func fetchCatalogPages(client *http.Client, repo, filter string) ([]catalogImage, error) {
 	var all []catalogImage
+	initialTotal := 0
+	pageSize := 0
 	for page := 0; page < 1000; page++ {
 		q := url.Values{}
 		q.Set("page_size", strconv.Itoa(catalogPageSize))
@@ -577,27 +586,59 @@ func fetchCatalogPages(client *http.Client, repo, filter string) ([]catalogImage
 		if err != nil {
 			return nil, fmt.Errorf("GET %s: %w", raw, err)
 		}
-		var body catalogResponse
+		var body catalogEnvelope
 		if err := json.Unmarshal(data, &body); err != nil {
 			return nil, fmt.Errorf("GET %s: %w", raw, err)
 		}
-		if body.Page != page {
-			return nil, fmt.Errorf("GET %s: got page %d, want %d", raw, body.Page, page)
+		if body.Page == nil || body.PageSize == nil || body.Total == nil {
+			return nil, fmt.Errorf("GET %s: catalog pagination metadata is missing", raw)
 		}
-		if body.Total < 0 {
-			return nil, fmt.Errorf("GET %s: invalid total %d", raw, body.Total)
+		if *body.Page != page {
+			return nil, fmt.Errorf("GET %s: got page %d, want %d", raw, *body.Page, page)
+		}
+		if *body.PageSize <= 0 {
+			return nil, fmt.Errorf("GET %s: invalid page_size %d", raw, *body.PageSize)
+		}
+		if *body.Total < 0 {
+			return nil, fmt.Errorf("GET %s: invalid total %d", raw, *body.Total)
+		}
+		if page == 0 {
+			initialTotal = *body.Total
+			pageSize = *body.PageSize
+		} else {
+			if *body.Total != initialTotal {
+				return nil, fmt.Errorf("GET %s: catalog total changed from %d to %d", raw, initialTotal, *body.Total)
+			}
+			if *body.PageSize != pageSize {
+				return nil, fmt.Errorf("GET %s: catalog page_size changed from %d to %d", raw, pageSize, *body.PageSize)
+			}
+		}
+		if len(body.Data) > pageSize {
+			return nil, fmt.Errorf("GET %s: page has %d rows, page_size is %d", raw, len(body.Data), pageSize)
+		}
+		if len(all)+len(body.Data) > initialTotal {
+			return nil, fmt.Errorf("GET %s: page returns more rows than total %d", raw, initialTotal)
 		}
 		all = append(all, body.Data...)
-		if len(all) >= body.Total {
+		if initialTotal == 0 {
+			return []catalogImage{}, nil
+		}
+		if len(all) == initialTotal {
+			expectedPages := (initialTotal + pageSize - 1) / pageSize
+			if page != expectedPages-1 {
+				return nil, fmt.Errorf("GET %s: catalog ended on page %d, expected %d pages", raw, page, expectedPages)
+			}
 			return all, nil
 		}
 		if len(body.Data) == 0 {
-			return nil, fmt.Errorf("GET %s: incomplete catalog pages before total %d", raw, body.Total)
+			return nil, fmt.Errorf("GET %s: incomplete catalog pages before total %d", raw, initialTotal)
+		}
+		if len(body.Data) < pageSize {
+			return nil, fmt.Errorf("GET %s: incomplete catalog page %d has %d rows, page_size is %d", raw, page, len(body.Data), pageSize)
 		}
 	}
 	return nil, fmt.Errorf("catalog pagination exceeded limit for %s", repo)
 }
-
 func validDigest(digest string) bool {
 	return canonicalDigestRE.MatchString(digest)
 }
@@ -791,6 +832,12 @@ func validatePlatformWrite(root *yaml.Node, lines []fileLine, r Result) (int, er
 	if imageNode.Kind != yaml.ScalarNode || imageNode.Style != 0 || digestNode.Kind != yaml.ScalarNode || digestNode.Style != 0 {
 		return 0, errors.New("Platform image and digest must be plain scalars on their own lines")
 	}
+	if imageNode.Value != r.Pin.Image {
+		return 0, errors.New("Platform image changed since it was verified")
+	}
+	if digestNode.Value != r.Pin.Digest {
+		return 0, errors.New("Platform digest changed since it was verified")
+	}
 	if imageNode.Line != r.Pin.imageScalar.line || digestNode.Line != r.Pin.digest.line {
 		return 0, errors.New("Platform image or digest moved since it was read")
 	}
@@ -821,15 +868,19 @@ func validatePlatformWrite(root *yaml.Node, lines []fileLine, r Result) (int, er
 	markers := []int{}
 	for i := bootcKey.Line; i < len(lines); i++ {
 		body := lines[i].body
-		if strings.TrimSpace(body) == "" {
+		trimmed := strings.TrimSpace(body)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") {
+			if generatedCommentRE.MatchString(trimmed) {
+				markers = append(markers, i+1)
+			}
 			continue
 		}
 		indent := leadingWhitespace(body)
 		if len(indent) <= len(bootcIndent) {
 			break
-		}
-		if generatedCommentRE.MatchString(strings.TrimSpace(body)) {
-			markers = append(markers, i+1)
 		}
 	}
 	if len(markers) > 1 {

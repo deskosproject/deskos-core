@@ -646,10 +646,10 @@ func TestRHELCatalogRowsAndFailures(t *testing.T) {
 		client, closeFn := catalogTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 			page := r.URL.Query().Get("page")
 			if page == "0" {
-				_ = json.NewEncoder(w).Encode(catalogResponse{Data: []catalogImage{row}, Page: 0, PageSize: 100, Total: 2})
+				_ = json.NewEncoder(w).Encode(catalogResponse{Data: []catalogImage{row}, Page: 0, PageSize: 1, Total: 2})
 				return
 			}
-			_ = json.NewEncoder(w).Encode(catalogResponse{Data: []catalogImage{row}, Page: 1, PageSize: 100, Total: 2})
+			_ = json.NewEncoder(w).Encode(catalogResponse{Data: []catalogImage{row}, Page: 1, PageSize: 1, Total: 2})
 		})
 		defer closeFn()
 		got, err := resolveImage(client, "registry.redhat.io", "rhel10/rhel-bootc", "10.3", ImageRule{Digest: "linux/amd64"})
@@ -664,10 +664,10 @@ func TestRHELCatalogRowsAndFailures(t *testing.T) {
 		client, closeFn := catalogTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 			page := r.URL.Query().Get("page")
 			if page == "0" {
-				_ = json.NewEncoder(w).Encode(catalogResponse{Data: []catalogImage{a}, Page: 0, PageSize: 100, Total: 2})
+				_ = json.NewEncoder(w).Encode(catalogResponse{Data: []catalogImage{a}, Page: 0, PageSize: 1, Total: 2})
 				return
 			}
-			_ = json.NewEncoder(w).Encode(catalogResponse{Data: []catalogImage{b}, Page: 1, PageSize: 100, Total: 2})
+			_ = json.NewEncoder(w).Encode(catalogResponse{Data: []catalogImage{b}, Page: 1, PageSize: 1, Total: 2})
 		})
 		defer closeFn()
 		_, err := resolveImage(client, "registry.redhat.io", "rhel10/rhel-bootc", "10.3", ImageRule{Digest: "linux/amd64"})
@@ -695,6 +695,71 @@ func TestRHELCatalogRowsAndFailures(t *testing.T) {
 					t.Fatalf("verify = %v, %v", ok, err)
 				}
 			})
+		}
+	})
+}
+
+func TestRHELCatalogPaginationMetadata(t *testing.T) {
+	amdA := dg("rhel-a")
+	list := dg("rhel-list")
+	row := exactCatalogImage("amd64", amdA, list, true, catalogHost, "rhel10/rhel-bootc", "10.3")
+
+	t.Run("omitted total", func(t *testing.T) {
+		client, closeFn := catalogTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []catalogImage{row}, "page": 0, "page_size": 100})
+		})
+		defer closeFn()
+		_, err := resolveImage(client, "registry.redhat.io", "rhel10/rhel-bootc", "10.3", ImageRule{Digest: "linux/amd64"})
+		if err == nil || !strings.Contains(err.Error(), "metadata") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+
+	t.Run("shrinking total", func(t *testing.T) {
+		client, closeFn := catalogTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("page") == "0" {
+				_ = json.NewEncoder(w).Encode(catalogResponse{Data: []catalogImage{row}, Page: 0, PageSize: 1, Total: 2})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(catalogResponse{Page: 1, PageSize: 1, Total: 1})
+		})
+		defer closeFn()
+		_, err := resolveImage(client, "registry.redhat.io", "rhel10/rhel-bootc", "10.3", ImageRule{Digest: "linux/amd64"})
+		if err == nil || !strings.Contains(err.Error(), "total changed") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+
+	t.Run("excess rows", func(t *testing.T) {
+		client, closeFn := catalogTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(catalogResponse{Data: []catalogImage{row, row}, Page: 0, PageSize: 100, Total: 1})
+		})
+		defer closeFn()
+		_, err := resolveImage(client, "registry.redhat.io", "rhel10/rhel-bootc", "10.3", ImageRule{Digest: "linux/amd64"})
+		if err == nil || !strings.Contains(err.Error(), "more rows than total") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+
+	t.Run("rows exceed page size", func(t *testing.T) {
+		client, closeFn := catalogTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(catalogResponse{Data: []catalogImage{row, row}, Page: 0, PageSize: 1, Total: 2})
+		})
+		defer closeFn()
+		_, err := resolveImage(client, "registry.redhat.io", "rhel10/rhel-bootc", "10.3", ImageRule{Digest: "linux/amd64"})
+		if err == nil || !strings.Contains(err.Error(), "page_size") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+
+	t.Run("short intermediate page", func(t *testing.T) {
+		client, closeFn := catalogTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(catalogResponse{Data: []catalogImage{row}, Page: 0, PageSize: 2, Total: 2})
+		})
+		defer closeFn()
+		_, err := resolveImage(client, "registry.redhat.io", "rhel10/rhel-bootc", "10.3", ImageRule{Digest: "linux/amd64"})
+		if err == nil || !strings.Contains(err.Error(), "incomplete") {
+			t.Fatalf("error = %v", err)
 		}
 	})
 }
