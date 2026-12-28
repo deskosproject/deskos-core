@@ -102,9 +102,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-// cmdTrack checks checksum-pinned artifacts and platform image digests against
-// upstream. With --write it moves only the pins the curated rules cover and
-// leaves the change for a person to review.
+// cmdTrack checks checksum-pinned artifacts and platform image digests against upstream.
 func cmdTrack(args []string, stdout io.Writer) error {
 	fs := newFlags("track")
 	fresh := fs.Bool("fresh", false, "also resolve newer releases and platform image tags")
@@ -121,8 +119,7 @@ func cmdTrack(args []string, stdout io.Writer) error {
 	var rules []track.Rule
 	var images []track.ImageRule
 	if *write || *fresh {
-		// A newer release or digest is only a candidate when the list says how to
-		// resolve it. Without the file the check still verifies hashes and digests.
+		// Without the rules file the check still verifies hashes and platform digests.
 		if _, statErr := os.Stat(*rulesPath); statErr == nil {
 			cfg, loadErr := track.LoadConfig(*rulesPath)
 			if loadErr != nil {
@@ -152,6 +149,7 @@ func cmdTrack(args []string, stdout io.Writer) error {
 				fmt.Fprintf(stdout, "%s %s %s ok\n", where, r.Pin.Image, r.Pin.Digest)
 			}
 			if r.FreshErr != nil {
+				drifted++
 				fmt.Fprintf(stdout, "%s %s upstream unknown: %v\n", where, r.Pin.Image, r.FreshErr)
 			} else if r.Movable() {
 				drifted++
@@ -159,7 +157,11 @@ func cmdTrack(args []string, stdout io.Writer) error {
 				if r.LatestVersionLabel != "" {
 					version = ", version " + r.LatestVersionLabel
 				}
-				fmt.Fprintf(stdout, "%s %s upstream has %s (%s%s)\n", where, r.Pin.Image, r.LatestDigest, r.LatestDigestType, version)
+				marker := ""
+				if r.NeedsEntitledConfirmation {
+					marker = " needs-entitled-confirmation"
+				}
+				fmt.Fprintf(stdout, "%s %s upstream has %s (%s%s)%s\n", where, r.Pin.Image, r.LatestDigest, r.LatestDigestType, version, marker)
 			} else if r.LatestDigest != "" {
 				fmt.Fprintf(stdout, "%s %s up to date at %s (%s)\n", where, r.Pin.Image, r.Pin.Digest, r.LatestDigestType)
 			} else if r.Note != "" {
@@ -175,6 +177,7 @@ func cmdTrack(args []string, stdout io.Writer) error {
 			fmt.Fprintf(stdout, "%s %s sha256 ok\n", where, r.Pin.Version)
 		}
 		if r.FreshErr != nil {
+			drifted++
 			fmt.Fprintf(stdout, "%s upstream unknown: %v\n", where, r.FreshErr)
 		} else if r.Newer() {
 			if r.Movable() {
@@ -186,6 +189,11 @@ func cmdTrack(args []string, stdout io.Writer) error {
 		}
 	}
 	if *write {
+		for _, r := range results {
+			if r.HashErr != nil || r.DigestErr != nil || r.FreshErr != nil {
+				return errors.New("refusing to write while a pin check failed")
+			}
+		}
 		moved, err := track.Apply(results)
 		if err != nil {
 			return err

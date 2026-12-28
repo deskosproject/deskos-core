@@ -6,8 +6,9 @@
 # tags `extensions.gnome.org-v110` for version `110`.
 #
 # Platform base images follow the `images` list: `index` pins the multi-arch
-# index digest and `linux/amd64` pins the amd64 manifest digest. Without a rule
-# the pin is reported and left alone.
+# index digest and `linux/amd64` pins the amd64 manifest digest. A rule may add
+# `variant` (for example `v2`); without one, exactly one unvaried descriptor is
+# required. Without a rule the pin is reported and left alone.
 #
 # Adding a repository pin or a Platform image means adding its rule in the same
 # change.
