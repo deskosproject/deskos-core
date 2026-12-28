@@ -14,6 +14,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools" / "track-bump.py"
+WORKFLOW = ROOT / ".github/workflows/track.yml"
 OLDD = "sha256:" + "a" * 64
 NEWD = "sha256:" + "b" * 64
 
@@ -33,17 +34,32 @@ def completed(returncode: int = 0, stdout: str = "", stderr: str = ""):
     return types.SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
 
 
-def plan_json(name: str, image: str, digest: str, manifest_names=None) -> str:
+def plan_json(
+    name: str,
+    image: str,
+    digest: str,
+    manifest_names=None,
+    image_owned_dirs=None,
+    system_groups=None,
+    has_repos: bool = False,
+) -> str:
     artifact = {"baseImage": {"image": image, "digest": digest}}
     if manifest_names is not None:
         artifact["packageManifest"] = list(manifest_names)
+    if image_owned_dirs is not None:
+        artifact["imageOwnedDirs"] = list(image_owned_dirs)
+    if system_groups is not None:
+        artifact["systemGroups"] = [{"name": name, "gid": gid} for name, gid in system_groups]
+    if has_repos:
+        artifact["rpmRepositories"] = [{"id": "test"}]
     return json.dumps({"platform": {"name": name}, "artifact": artifact})
 
 
-def track_line(name: str, old: str, new: str, digest_type: str = "index") -> str:
+def track_move(name: str, image: str, old: str, new: str, digest_type: str = "index", marker: bool = False, prefix: str = "/work") -> str:
+    suffix = " needs-entitled-confirmation" if marker else ""
     return (
-        f"/work/resources/platforms/{name}.yaml:9 quay.io/test/foo:1 "
-        f"upstream has {new} ({digest_type}, version 1.2.3)"
+        f"{prefix}/resources/platforms/{name}.yaml:9 {image} {old} ok\n"
+        f"{prefix}/resources/platforms/{name}.yaml:9 {image} upstream has {new} ({digest_type}, version 1.2.3){suffix}\n"
     )
 
 
@@ -64,13 +80,14 @@ FROM quay.io/test/foo:1@NEWDIGEST
 RUN set -eu; \\
     for d in '/opt' '/usr/local'; do \\
         if [ -L "$d" ]; then rm "$d"; fi; \\
+        if [ -e "$d" ] && [ ! -d "$d" ]; then echo "$d is not a directory" >&2; exit 1; fi; \\
         mkdir -p "$d"; \\
     done
 
 # Package groups
 RUN --mount=type=tmpfs,target=/var/lib/rhsm \\
     --mount=type=tmpfs,target=/var/log/rhsm \\
-    if [ -e /etc/yum.repos.d/redhat.repo ]; then exit 1; fi \\
+    if [ -e /etc/yum.repos.d/redhat.repo ]; then echo 'refusing to run dnf: /etc/yum.repos.d/redhat.repo already exists' >&2; exit 1; fi \\
     && dnf -y group install \\
         'workstation-product-environment' \\
     && dnf clean all \\
@@ -81,11 +98,53 @@ RUN --mount=type=tmpfs,target=/var/lib/rhsm \\
     && dnf -y install 'bash'
 """
 
+SHELL_FIXTURE = """\
+FROM quay.io/test/foo:1@NEWDIGEST
+
+# Package groups
+RUN --mount=type=tmpfs,target=/var/lib/rhsm \\
+    --mount=type=tmpfs,target=/var/log/rhsm \\
+    if [ -e /etc/yum.repos.d/redhat.repo ]; then echo 'refusing to run dnf: /etc/yum.repos.d/redhat.repo already exists' >&2; exit 1; fi \\
+    && dnf -y group install \\
+        'workstation-product-environment' \\
+    && dnf clean all \\
+    && rm -f /etc/yum.repos.d/redhat.repo
+"""
+
+
+def publish_script() -> str:
+    lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if "name: Apply the patch and update the bot branch and pull request" in line:
+            start = index
+            break
+    if start is None:
+        raise AssertionError("publish step not found")
+    cursor = start
+    while not lines[cursor].strip().startswith("run: |"):
+        cursor += 1
+    base_indent = len(lines[cursor]) - len(lines[cursor].lstrip())
+    content_indent = base_indent + 2
+    out = []
+    cursor += 1
+    while cursor < len(lines):
+        line = lines[cursor]
+        if line.strip() and len(line) - len(line.lstrip()) <= base_indent:
+            break
+        out.append(line[content_indent:] if len(line) >= content_indent else "")
+        cursor += 1
+    return "\n".join(out) + "\n"
+
 
 class ContainerfileParsing(unittest.TestCase):
-    def test_truncates_after_groups_and_adds_separate_inventory_run(self) -> None:
-        from_ref, truncated = tool.manifest_containerfile(CONTAINERFILE.replace("NEWDIGEST", NEWD))
+    def test_truncates_after_groups_and_preserves_exact_prefix(self) -> None:
+        fixture = CONTAINERFILE.replace("NEWDIGEST", NEWD)
+        from_ref, truncated = tool.manifest_containerfile(fixture)
+        marker = "    && rm -f /etc/yum.repos.d/redhat.repo\n"
+        prefix = fixture[: fixture.index(marker) + len(marker)]
         self.assertEqual(from_ref, "quay.io/test/foo:1@" + NEWD)
+        self.assertTrue(truncated.startswith(prefix + "\nRUN set -eu; rpm -qa"))
         instructions = tool.parse_instructions(truncated)
         runs = [item for item in instructions if item.keyword == "RUN"]
         self.assertEqual(len(runs), 3)
@@ -93,45 +152,75 @@ class ContainerfileParsing(unittest.TestCase):
         self.assertIn("dnf -y group install", runs[1].command)
         self.assertTrue(runs[2].command.startswith("set -eu; rpm -qa"))
         self.assertIn(tool.PACKAGE_RAW_PATH, runs[2].command)
-        self.assertEqual(runs[2].flags, [])
         self.assertNotIn("dnf -y install", truncated)
-        self.assertNotIn(tool.PACKAGE_RAW_PATH, runs[1].command)
 
-    def test_repository_goldens_truncate(self) -> None:
+    def test_repository_goldens_truncate_with_byte_exact_prefix(self) -> None:
         golden = ROOT / "internal/compiler/testdata/golden"
-        fedora_ref, fedora = tool.manifest_containerfile((golden / "deskos-core-fedora-45.Containerfile").read_text())
-        centos_ref, centos = tool.manifest_containerfile((golden / "deskos-core-centos-stream-10.Containerfile").read_text())
-        alma_ref, alma = tool.manifest_containerfile((golden / "deskos-core-almalinux-10.Containerfile").read_text())
-        self.assertTrue(fedora_ref.startswith("quay.io/deskos/fedora-silverblue:45@sha256:"))
-        self.assertTrue(centos_ref.startswith("quay.io/centos-bootc/centos-bootc:stream10@sha256:"))
-        self.assertTrue(alma_ref.startswith("quay.io/almalinuxorg/almalinux-bootc:10@sha256:"))
-        self.assertIn("/usr/local", fedora)
-        self.assertNotIn("for d in", centos)
-        self.assertNotIn("for d in", alma)
-        for text in (fedora, centos, alma):
-            self.assertIn("dnf -y group install", text)
-            self.assertTrue(text.rstrip().endswith(f"> {tool.PACKAGE_RAW_PATH}"))
-            self.assertNotIn("dnf -y install", text)
+        for filename in (
+            "deskos-core-fedora-45.Containerfile",
+            "deskos-core-centos-stream-10.Containerfile",
+            "deskos-core-almalinux-10.Containerfile",
+        ):
+            with self.subTest(filename=filename):
+                text = (golden / filename).read_text()
+                from_ref, truncated = tool.manifest_containerfile(text)
+                self.assertTrue(from_ref.startswith(("quay.io/deskos/", "quay.io/centos-bootc/", "quay.io/almalinuxorg/")))
+                instructions = tool.parse_instructions(text)
+                group = next(
+                    item for item in instructions if item.keyword == "RUN" and "dnf -y group install" in item.command
+                )
+                prefix = "".join(text.splitlines(keepends=True)[: group.end + 1])
+                self.assertTrue(truncated.startswith(prefix))
+                self.assertIn("dnf -y group install", truncated)
+                self.assertTrue(truncated.rstrip().endswith(f"> {tool.PACKAGE_RAW_PATH}"))
+                self.assertNotIn("dnf -y install", truncated)
+        fedora_prefix = tool.manifest_containerfile((golden / "deskos-core-fedora-45.Containerfile").read_text())[1]
+        self.assertIn("for d in '/opt' '/usr/local'", fedora_prefix)
 
-    def test_rejects_missing_or_unrecognized_prefix(self) -> None:
+    def test_rejects_unknown_ambiguous_or_reordered_prefix(self) -> None:
+        base = CONTAINERFILE.replace("NEWDIGEST", NEWD)
+        cases = [
+            "FROM example.test/base:1\nRUN true\n",
+            "FROM example.test/base:1\nENV FOO bar\n" + base[base.index("# Package groups"):],
+            base.replace("FROM quay.io/test/foo:1@" + NEWD, "FROM quay.io/test/foo:1@" + NEWD + "\nCOPY other/ /"),
+            base.replace("FROM quay.io/test/foo:1@" + NEWD, "FROM quay.io/test/foo:1@" + NEWD + "\nRUN echo 'group install'"),
+            base + "\nRUN --mount=type=tmpfs,target=/var/lib/rhsm\nRUN dnf -y group install 'x'\n",
+            base.replace("--mount=type=tmpfs,target=/var/log/rhsm", "--mount=type=tmpfs,target=/tmp/other"),
+        ]
+        for fixture in cases:
+            with self.subTest(fixture=fixture[:80]):
+                with self.assertRaises(ValueError):
+                    tool.manifest_containerfile(fixture)
+
+    def test_rejects_reordered_system_groups_before_image_dirs(self) -> None:
+        command = (
+            "set -eu; if getent group desk >/dev/null 2>&1; then "
+            "[ \"$(getent group desk | cut -d: -f3)\" = 1234 ] || { echo 'group desk exists with another gid' >&2; exit 1; }; "
+            "else groupadd -g 1234 desk; fi; true"
+        )
+        fixture = (
+            "FROM quay.io/test/foo:1@" + NEWD + "\n"
+            "RUN " + command + "\n"
+            "RUN set -eu; for d in '/opt'; do if [ -L \"$d\" ]; then rm \"$d\"; fi; "
+            "if [ -e \"$d\" ] && [ ! -d \"$d\" ]; then echo \"$d is not a directory\" >&2; exit 1; fi; "
+            "mkdir -p \"$d\"; done\n"
+            + CONTAINERFILE[CONTAINERFILE.index("# Package groups"):].replace("NEWDIGEST", NEWD)
+        )
         with self.assertRaises(ValueError):
-            tool.manifest_containerfile("FROM example.test/base:1\nRUN true\n")
+            tool.manifest_containerfile(fixture)
+
+    def test_plan_prerequisites_must_match(self) -> None:
+        fixture = CONTAINERFILE.replace("NEWDIGEST", NEWD)
+        matching = tool.PlatformData("foo", "quay.io/test/foo:1", NEWD, None, [], False, image_owned_dirs=["/opt", "/usr/local"])
+        from_ref, _ = tool.manifest_containerfile(fixture, matching)
+        self.assertEqual(from_ref, "quay.io/test/foo:1@" + NEWD)
+        mismatch = tool.PlatformData("foo", "quay.io/test/foo:1", NEWD, None, [], False, image_owned_dirs=["/var"])
         with self.assertRaises(ValueError):
-            tool.manifest_containerfile(
-                "FROM example.test/base:1\nENV FOO bar\n"
-                "RUN dnf -y group install 'workstation-product-environment'\n"
-            )
-        with self.assertRaises(ValueError):
-            tool.manifest_containerfile(
-                "FROM example.test/base:1\n"
-                "RUN set -eu; getent group desk >/dev/null || groupadd -g 1000 desk\n"
-                "RUN set -eu; for d in '/opt'; do if [ -L \"$d\" ]; then rm \"$d\"; fi; mkdir -p \"$d\"; done\n"
-                "RUN dnf -y group install 'workstation-product-environment'\n"
-            )
+            tool.manifest_containerfile(fixture, mismatch)
 
 
 class TypedPlatformData(unittest.TestCase):
-    def test_plan_supplies_image_digest_and_manifest(self) -> None:
+    def test_plan_supplies_typed_data(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             manifest = root / "resources/platforms/manifests/foo.txt"
@@ -139,13 +228,19 @@ class TypedPlatformData(unittest.TestCase):
             manifest.write_text("alpha\nbeta\n", encoding="utf-8")
 
             def runner(command, cwd=None):
-                return completed(stdout=plan_json("foo", "quay.io/test/foo:1", OLDD, ["beta", "alpha"]))
+                return completed(stdout=plan_json(
+                    "foo", "quay.io/test/foo:1", OLDD, ["beta", "alpha"],
+                    image_owned_dirs=["/opt"], system_groups=[("desk", 1234)], has_repos=True,
+                ))
 
             pin = tool.plan_platform("deskosctl", root / "resources", "foo", runner, root)
         self.assertEqual(pin.image, "quay.io/test/foo:1")
         self.assertEqual(pin.digest, OLDD)
         self.assertEqual(pin.manifest, "resources/platforms/manifests/foo.txt")
         self.assertEqual(pin.manifest_names, ["alpha", "beta"])
+        self.assertEqual(pin.image_owned_dirs, ["/opt"])
+        self.assertEqual(pin.system_groups, [("desk", 1234)])
+        self.assertTrue(pin.has_repos)
 
     def test_missing_plan_fields_or_manifest_path_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -168,45 +263,17 @@ class TypedPlatformData(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_json(plan_json("foo", "quay.io/test/foo:1", OLDD, ["alpha"]))
 
-    def test_track_output_type_parsing(self) -> None:
-        text = track_line("foo", OLDD, NEWD, "linux/amd64")
-        self.assertEqual(tool.digest_types_from_track(text), {"foo": "linux/amd64"})
-        self.assertEqual(tool.digest_types_from_track("unrelated"), {})
-
-
-class GitDetection(unittest.TestCase):
-    def test_moved_platform_is_detected_from_git_diff_and_plans(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            (root / "resources/platforms/manifests").mkdir(parents=True)
-            foo = root / "resources/platforms/foo.yaml"
-            other = root / "resources/platforms/other.yaml"
-            foo.write_text(platform_prose(), encoding="utf-8")
-            other.write_text(platform_prose(), encoding="utf-8")
-            (root / "resources/platforms/manifests/foo.txt").write_text("alpha\n", encoding="utf-8")
-            (root / "resources/platforms/manifests/other.txt").write_text("alpha\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
-            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
-            subprocess.run(
-                ["git", "-C", str(root), "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-qm", "init"],
-                check=True,
-            )
-            foo.write_text(platform_prose() + "# changed\n", encoding="utf-8")
-            other.write_text(platform_prose() + "# other changed\n", encoding="utf-8")
-
-            def runner(command, cwd=None):
-                if command[1] != "plan":
-                    raise AssertionError(command)
-                resources = pathlib.Path(command[3])
-                name = command[5].removeprefix("deskos-core-")
-                digest = NEWD if resources == root / "resources" and name == "foo" else OLDD
-                return completed(stdout=plan_json(name, f"quay.io/test/{name}:1", digest, ["alpha"]))
-
-            changes = tool.detect_moved_platforms(root, "HEAD", "deskosctl", runner)
-
-        self.assertEqual([change.pin.name for change in changes], ["foo"])
-        self.assertEqual(changes[0].old_digest, OLDD)
-        self.assertEqual(changes[0].pin.digest, NEWD)
+    def test_track_output_parses_real_line_shape(self) -> None:
+        text = track_move("centos-stream-10", "quay.io/centos-bootc/centos-bootc:stream10", OLDD, NEWD)
+        moves = tool.track_moves_from_output(text)
+        self.assertEqual(moves, [tool.TrackMove("centos-stream-10", OLDD, NEWD, "index")])
+        rhel = track_move("rhel-10", "registry.redhat.io/rhel10/rhel-bootc:10.3", OLDD, NEWD, "linux/amd64", marker=True)
+        self.assertEqual(tool.track_moves_from_output(rhel), [tool.TrackMove("rhel-10", OLDD, NEWD, "linux/amd64")])
+        self.assertEqual(tool.track_moves_from_output("unrelated"), [])
+        with self.assertRaises(ValueError):
+            tool.track_moves_from_output(text.splitlines()[1] + "\n")
+        with self.assertRaises(ValueError):
+            tool.track_moves_from_output(text + track_move("centos-stream-10", "quay.io/centos-bootc/centos-bootc:stream10", OLDD, OLDD))
 
 
 class Exceptions(unittest.TestCase):
@@ -292,8 +359,11 @@ class ManifestBuildAndShell(unittest.TestCase):
             manifest = root / "resources/platforms/manifests/foo.txt"
             manifest.parent.mkdir(parents=True)
             manifest.write_text("alpha\nbeta\n", encoding="utf-8")
-            pin = tool.PlatformData("foo", "quay.io/test/foo:1", NEWD, "resources/platforms/manifests/foo.txt", ["alpha", "beta"], False)
-            change = tool.PlatformChange(pin=pin, old_digest=OLDD, old_manifest_names=["alpha", "beta"], digest_type="index")
+            pin = tool.PlatformData(
+                "foo", "quay.io/test/foo:1", NEWD, "resources/platforms/manifests/foo.txt",
+                ["alpha", "beta"], False, image_owned_dirs=["/opt", "/usr/local"],
+            )
+            change = tool.PlatformChange(pin=pin, old_digest=OLDD, digest_type="index")
             pulls = []
             sleeps = []
 
@@ -312,8 +382,7 @@ class ManifestBuildAndShell(unittest.TestCase):
                 if command[:3] == ["sudo", "podman", "create"]:
                     return completed(stdout="cid123\n")
                 if command[:3] == ["sudo", "podman", "cp"]:
-                    host = pathlib.Path(command[4])
-                    host.write_text("charlie\nbeta\nalpha\nalpha\n", encoding="utf-8")
+                    pathlib.Path(command[4]).write_text("charlie\nbeta\nalpha\nalpha\n", encoding="utf-8")
                     return completed()
                 if command[:3] == ["sudo", "podman", "rm"]:
                     return completed()
@@ -333,8 +402,11 @@ class ManifestBuildAndShell(unittest.TestCase):
             manifest = root / "resources/platforms/manifests/foo.txt"
             manifest.parent.mkdir(parents=True)
             manifest.write_text("alpha\n", encoding="utf-8")
-            pin = tool.PlatformData("foo", "quay.io/test/foo:1", NEWD, "resources/platforms/manifests/foo.txt", ["alpha"], False)
-            change = tool.PlatformChange(pin=pin, old_digest=OLDD, old_manifest_names=["alpha"], digest_type="index")
+            pin = tool.PlatformData(
+                "foo", "quay.io/test/foo:1", NEWD, "resources/platforms/manifests/foo.txt",
+                ["alpha"], False, image_owned_dirs=["/opt", "/usr/local"],
+            )
+            change = tool.PlatformChange(pin=pin, old_digest=OLDD, digest_type="index")
             calls = []
 
             def runner(command, cwd=None):
@@ -366,6 +438,7 @@ class ManifestBuildAndShell(unittest.TestCase):
             tool.PACKAGE_RAW_PATH = old_raw
         env = dict(os.environ)
         env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
+        result = None
         for instruction in instructions:
             if instruction.keyword != "RUN":
                 continue
@@ -386,21 +459,7 @@ class ManifestBuildAndShell(unittest.TestCase):
             rpm.write_text("#!/bin/sh\necho partial\n")
             rpm.chmod(0o755)
             raw = root / "raw.txt"
-            old_raw = tool.PACKAGE_RAW_PATH
-            tool.PACKAGE_RAW_PATH = str(raw)
-            try:
-                fixture = f"""FROM quay.io/test/foo:1@{NEWD}
-RUN --mount=type=tmpfs,target=/var/lib/rhsm \\
-    if [ -e {root}/absent ]; then exit 1; fi \\
-    && dnf -y group install 'workstation' \\
-    && dnf clean all \\
-    && rm -f {root}/absent
-RUN --mount=type=tmpfs,target=/var/lib/rhsm \\
-    && dnf -y install 'bash'
-"""
-                result = self.run_truncated_runs(fixture, fakebin, raw)
-            finally:
-                tool.PACKAGE_RAW_PATH = old_raw
+            result = self.run_truncated_runs(SHELL_FIXTURE.replace("NEWDIGEST", NEWD), fakebin, raw)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("partial", result.stdout)
             self.assertFalse(raw.exists())
@@ -420,19 +479,7 @@ RUN --mount=type=tmpfs,target=/var/lib/rhsm \\
             rpm.write_text("#!/bin/sh\necho partial-package\nexit 1\n")
             rpm.chmod(0o755)
             raw = root / "raw.txt"
-            old_raw = tool.PACKAGE_RAW_PATH
-            tool.PACKAGE_RAW_PATH = str(raw)
-            try:
-                fixture = f"""FROM quay.io/test/foo:1@{NEWD}
-RUN --mount=type=tmpfs,target=/var/lib/rhsm \\
-    if [ -e {root}/absent ]; then exit 1; fi \\
-    && dnf -y group install 'workstation' \\
-    && dnf clean all \\
-    && rm -f {root}/absent
-"""
-                result = self.run_truncated_runs(fixture, fakebin, raw)
-            finally:
-                tool.PACKAGE_RAW_PATH = old_raw
+            result = self.run_truncated_runs(SHELL_FIXTURE.replace("NEWDIGEST", NEWD), fakebin, raw)
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue(raw.exists())
             self.assertEqual(raw.read_text(encoding="utf-8"), "partial-package\n")
@@ -441,10 +488,70 @@ RUN --mount=type=tmpfs,target=/var/lib/rhsm \\
             self.assertEqual(manifest.read_text(encoding="utf-8"), "alpha\n")
 
 
+class Replay(unittest.TestCase):
+    def runner(self, root: pathlib.Path, packages: str):
+        def run(command, cwd=None):
+            if command[1] == "plan":
+                return completed(stdout=plan_json(
+                    "foo", "quay.io/test/foo:1", NEWD, ["alpha"],
+                    image_owned_dirs=["/opt", "/usr/local"],
+                ))
+            if command[1] == "render":
+                out = pathlib.Path(command[command.index("--output") + 1])
+                out.mkdir(parents=True)
+                (out / "Containerfile").write_text(CONTAINERFILE.replace("NEWDIGEST", NEWD), encoding="utf-8")
+                return completed()
+            if command[:3] == ["sudo", "podman", "pull"]:
+                return completed()
+            if command[:3] == ["sudo", "podman", "build"]:
+                return completed()
+            if command[:3] == ["sudo", "podman", "create"]:
+                return completed(stdout="cid\n")
+            if command[:3] == ["sudo", "podman", "cp"]:
+                pathlib.Path(command[4]).write_text(packages, encoding="utf-8")
+                return completed()
+            if command[:3] == ["sudo", "podman", "rm"]:
+                return completed()
+            raise AssertionError(command)
+        return run
+
+    def root(self, manifest_text: str) -> pathlib.Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        (root / "resources/platforms/manifests").mkdir(parents=True)
+        (root / "resources/platforms/manifests/foo.txt").write_text(manifest_text, encoding="utf-8")
+        (root / ".github/matrices").mkdir(parents=True)
+        record = root / "tests/supply-chain/exceptions-foo.json"
+        record.parent.mkdir(parents=True)
+        record.write_text("{}", encoding="utf-8")
+        (root / ".github/matrices/image-publish.json").write_text(json.dumps([
+            {"token": "foo", "exceptions": "tests/supply-chain/exceptions-foo.json"}
+        ]), encoding="utf-8")
+        return root
+
+    def test_replay_matches_current_manifest(self) -> None:
+        root = self.root("alpha\n")
+        result = tool.replay_manifest(root, "bin/deskosctl", "foo", self.runner(root, "alpha\n"), lambda _: None)
+        self.assertEqual(result.new_text, "alpha\n")
+
+    def test_replay_mismatch_fails(self) -> None:
+        root = self.root("alpha\n")
+        with self.assertRaises(ValueError):
+            tool.replay_manifest(root, "bin/deskosctl", "foo", self.runner(root, "alpha\ncharlie\n"), lambda _: None)
+
+    def test_replay_rejects_entitled_and_unknown_platforms(self) -> None:
+        root = self.root("alpha\n")
+        with self.assertRaises(ValueError):
+            tool.replay_manifest(root, "bin/deskosctl", "rhel-10", self.runner(root, "alpha\n"), lambda _: None)
+        with self.assertRaises(ValueError):
+            tool.replay_manifest(root, "bin/deskosctl", "unknown", self.runner(root, "alpha\n"), lambda _: None)
+
+
 class Body(unittest.TestCase):
     def change(self, name: str, image: str, digest_type: str, new_digest: str = NEWD) -> tool.PlatformChange:
         pin = tool.PlatformData(name, image, new_digest, None, [], name in tool.ENTITLED_PLATFORMS)
-        return tool.PlatformChange(pin=pin, old_digest=OLDD, old_manifest_names=[], digest_type=digest_type)
+        return tool.PlatformChange(pin=pin, old_digest=OLDD, digest_type=digest_type)
 
     def test_body_lists_pins_manifests_prose_and_entitled_marker(self) -> None:
         changes = [
@@ -473,56 +580,91 @@ class Body(unittest.TestCase):
         self.assertIn("No package manifest in Core.", body)
 
     def test_prose_extraction_skips_generated_line(self) -> None:
-        text = platform_prose()
-        lines = tool.prose_to_recheck(text)
+        lines = tool.prose_to_recheck(platform_prose())
         self.assertEqual(len(lines), 1)
         self.assertEqual(lines[0][0], 2)
         self.assertIn("Measured 2026-10-20", lines[0][1])
 
 
+def write_fixture_root(root: pathlib.Path, platform: str, exception_path: str, exception_text: str) -> None:
+    (root / "resources/platforms/manifests").mkdir(parents=True)
+    (root / "resources/platforms" / f"{platform}.yaml").write_text(platform_prose(), encoding="utf-8")
+    (root / "resources/platforms/manifests" / f"{platform}.txt").write_text("alpha\n", encoding="utf-8")
+    (root / ".github/matrices").mkdir(parents=True)
+    record = root / exception_path
+    record.parent.mkdir(parents=True)
+    record.write_text(exception_text, encoding="utf-8")
+    (root / ".github/matrices/image-publish.json").write_text(json.dumps([
+        {"token": platform, "exceptions": exception_path}
+    ]), encoding="utf-8")
+
+
+def exception_text(image: str, digest: str) -> str:
+    return (
+        "{\r\n"
+        '  "owner": "owner",\r\n'
+        '  "base": {\r\n'
+        f'    "image": "{image}",\r\n'
+        f'    "digest": "{digest}"\r\n'
+        "  },\r\n"
+        '  "exceptions": [{"reason": "keeps ' + digest + '"}]\r\n'
+        "}\r\n"
+    )
+
+
 class Prepare(unittest.TestCase):
-    def test_prepare_updates_manifest_exception_and_body_from_git_and_plans(self) -> None:
+    def test_rhel_only_bump_skips_plan_and_marks_body(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            (root / "resources/platforms/manifests").mkdir(parents=True)
-            (root / ".github/matrices").mkdir(parents=True)
-            (root / "tests/supply-chain").mkdir(parents=True)
-            platform = root / "resources/platforms/foo.yaml"
-            platform.write_text(platform_prose(), encoding="utf-8")
-            (root / "resources/platforms/manifests/foo.txt").write_text("alpha\n", encoding="utf-8")
+            write_fixture_root(
+                root, "rhel-10", "tests/supply-chain/exceptions-foo.json", exception_text("quay.io/test/foo:1", OLDD)
+            )
             (root / ".github/matrices/image-publish.json").write_text(json.dumps([
-                {"token": "foo", "exceptions": "tests/supply-chain/exceptions-foo.json"}
+                {"token": "centos-stream-10", "exceptions": "tests/supply-chain/exceptions-foo.json"}
             ]), encoding="utf-8")
-            record = root / "tests/supply-chain/exceptions-foo.json"
-            record.write_text(
-                "{\r\n"
-                '  "owner": "owner",\r\n'
-                '  "base": {\r\n'
-                '    "image": "quay.io/test/foo:1",\r\n'
-                f'    "digest": "{OLDD}"\r\n'
-                "  },\r\n"
-                '  "exceptions": [{"reason": "keeps ' + OLDD + '"}]\r\n'
-                "}\r\n",
-                encoding="utf-8",
+
+            def runner(command, cwd=None):
+                raise AssertionError(f"RHEL must not be planned or rendered: {command}")
+
+            output = root / "body.md"
+            changes, diffs, body = tool.prepare(
+                root,
+                "bin/deskosctl",
+                output,
+                runner,
+                track_output=track_move(
+                    "rhel-10", "registry.redhat.io/rhel10/rhel-bootc:10.3", OLDD, NEWD,
+                    "linux/amd64", marker=True,
+                ),
             )
-            subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
-            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
-            subprocess.run(
-                ["git", "-C", str(root), "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-qm", "init"],
-                check=True,
-            )
-            platform.write_text(platform_prose() + "# changed\n", encoding="utf-8")
+            body_text = output.read_text(encoding="utf-8")
+        self.assertEqual(len(changes), 1)
+        self.assertTrue(changes[0].needs_entitled)
+        self.assertEqual(diffs, {})
+        self.assertIn(f"`{OLDD}` -> `{NEWD}` (`linux/amd64`) `needs-entitled-confirmation`", body_text)
+        self.assertIn("No package manifest in Core.", body_text)
+
+    def test_mixed_public_and_rhel_plans_only_the_public_platform(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            image = "quay.io/centos-bootc/centos-bootc:stream10"
+            write_fixture_root(root, "centos-stream-10", "tests/supply-chain/exceptions-foo.json", exception_text(image, OLDD))
+            (root / "resources/platforms/rhel-10.yaml").write_text(platform_prose(), encoding="utf-8")
+            plan_calls = []
+            container = CONTAINERFILE.replace("quay.io/test/foo:1", image).replace("NEWDIGEST", NEWD)
 
             def runner(command, cwd=None):
                 if command[1] == "plan":
-                    resources = pathlib.Path(command[3])
-                    name = command[5].removeprefix("deskos-core-")
-                    digest = NEWD if resources == root / "resources" else OLDD
-                    return completed(stdout=plan_json(name, "quay.io/test/foo:1", digest, ["alpha"]))
+                    plan_calls.append(command)
+                    self.assertEqual(command[5], "deskos-core-centos-stream-10")
+                    return completed(stdout=plan_json(
+                        "centos-stream-10", image, NEWD, ["alpha"], image_owned_dirs=["/opt", "/usr/local"]
+                    ))
                 if command[1] == "render":
+                    self.assertEqual(command[5], "deskos-core-centos-stream-10")
                     out = pathlib.Path(command[command.index("--output") + 1])
                     out.mkdir(parents=True)
-                    (out / "Containerfile").write_text(CONTAINERFILE.replace("NEWDIGEST", NEWD), encoding="utf-8")
+                    (out / "Containerfile").write_text(container, encoding="utf-8")
                     return completed()
                 if command[:3] == ["sudo", "podman", "pull"]:
                     return completed()
@@ -531,60 +673,80 @@ class Prepare(unittest.TestCase):
                 if command[:3] == ["sudo", "podman", "create"]:
                     return completed(stdout="cid\n")
                 if command[:3] == ["sudo", "podman", "cp"]:
-                    pathlib.Path(command[4]).write_text("alpha\ncharlie\ncharlie\n", encoding="utf-8")
+                    pathlib.Path(command[4]).write_text("alpha\ncharlie\n", encoding="utf-8")
                     return completed()
                 if command[:3] == ["sudo", "podman", "rm"]:
                     return completed()
                 raise AssertionError(command)
 
-            body_path = root / "body.md"
-            changes, diffs, body = tool.prepare(
+            output = root / "body.md"
+            changes, diffs, _ = tool.prepare(
                 root,
                 "bin/deskosctl",
-                "HEAD",
-                body_path,
+                output,
                 runner,
-                track_output=track_line("foo", OLDD, NEWD),
+                track_output=(
+                    track_move("centos-stream-10", image, OLDD, NEWD)
+                    + track_move(
+                        "rhel-10", "registry.redhat.io/rhel10/rhel-bootc:10.3", OLDD, NEWD,
+                        "linux/amd64", marker=True,
+                    )
+                ),
             )
-            manifest_after = (root / "resources/platforms/manifests/foo.txt").read_text(encoding="utf-8")
-            record_bytes = record.read_bytes().decode("utf-8")
-            body_after = body_path.read_text(encoding="utf-8")
+            body_text = output.read_text(encoding="utf-8")
+            manifest_after = (root / "resources/platforms/manifests/centos-stream-10.txt").read_text(encoding="utf-8")
+            record_after = (root / "tests/supply-chain/exceptions-foo.json").read_bytes().decode("utf-8")
 
-        self.assertEqual(len(changes), 1)
-        self.assertEqual(diffs["foo"], (["charlie"], []))
+        self.assertEqual(len(plan_calls), 1)
+        self.assertEqual([change.pin.name for change in changes], ["centos-stream-10", "rhel-10"])
+        self.assertEqual(diffs["centos-stream-10"], (["charlie"], []))
         self.assertEqual(manifest_after, "alpha\ncharlie\n")
-        self.assertIn(f'"digest": "{NEWD}"', record_bytes)
-        self.assertIn("\r\n", record_bytes)
-        self.assertIn(f"`{OLDD}` -> `{NEWD}` (`index`)", body_after)
-        self.assertIn("`charlie`", body_after)
-        self.assertIn("## Prose to recheck", body_after)
+        self.assertIn("\r\n", record_after)
+        self.assertIn(f'"digest": "{NEWD}"', record_after)
+        self.assertIn("needs-entitled-confirmation", body_text)
+        self.assertIn("centos-stream-10", body_text)
+        self.assertIn("rhel-10", body_text)
 
-    def test_prepare_refuses_missing_matrix_mapping_without_manifest_write(self) -> None:
+    def test_public_plan_digest_mismatch_fails_without_writing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            (root / "resources/platforms/manifests").mkdir(parents=True)
-            (root / ".github/matrices").mkdir(parents=True)
-            platform = root / "resources/platforms/foo.yaml"
-            platform.write_text(platform_prose(), encoding="utf-8")
-            (root / "resources/platforms/manifests/foo.txt").write_text("alpha\n", encoding="utf-8")
-            (root / ".github/matrices/image-publish.json").write_text("[]", encoding="utf-8")
-            subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
-            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
-            subprocess.run(
-                ["git", "-C", str(root), "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-qm", "init"],
-                check=True,
-            )
-            platform.write_text(platform_prose() + "# changed\n", encoding="utf-8")
+            image = "quay.io/centos-bootc/centos-bootc:stream10"
+            write_fixture_root(root, "centos-stream-10", "tests/supply-chain/exceptions-foo.json", exception_text(image, OLDD))
 
             def runner(command, cwd=None):
                 if command[1] == "plan":
-                    resources = pathlib.Path(command[3])
-                    digest = NEWD if resources == root / "resources" else OLDD
-                    return completed(stdout=plan_json("foo", "quay.io/test/foo:1", digest, ["alpha"]))
+                    return completed(stdout=plan_json("centos-stream-10", image, OLDD, ["alpha"]))
+                raise AssertionError(command)
+
+            with self.assertRaises(ValueError):
+                tool.prepare(
+                    root,
+                    "bin/deskosctl",
+                    runner=runner,
+                    track_output=track_move("centos-stream-10", image, OLDD, NEWD),
+                )
+            manifest_after = (root / "resources/platforms/manifests/centos-stream-10.txt").read_text(encoding="utf-8")
+        self.assertEqual(manifest_after, "alpha\n")
+
+    def test_exception_failure_after_manifest_build_keeps_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            image = "quay.io/centos-bootc/centos-bootc:stream10"
+            write_fixture_root(
+                root, "centos-stream-10", "tests/supply-chain/exceptions-foo.json",
+                exception_text(image, "sha256:" + "c" * 64),
+            )
+            container = CONTAINERFILE.replace("quay.io/test/foo:1", image).replace("NEWDIGEST", NEWD)
+
+            def runner(command, cwd=None):
+                if command[1] == "plan":
+                    return completed(stdout=plan_json(
+                        "centos-stream-10", image, NEWD, ["alpha"], image_owned_dirs=["/opt", "/usr/local"]
+                    ))
                 if command[1] == "render":
                     out = pathlib.Path(command[command.index("--output") + 1])
                     out.mkdir(parents=True)
-                    (out / "Containerfile").write_text(CONTAINERFILE.replace("NEWDIGEST", NEWD), encoding="utf-8")
+                    (out / "Containerfile").write_text(container, encoding="utf-8")
                     return completed()
                 if command[:3] == ["sudo", "podman", "pull"]:
                     return completed()
@@ -600,37 +762,14 @@ class Prepare(unittest.TestCase):
                 raise AssertionError(command)
 
             with self.assertRaises(ValueError):
-                tool.prepare(root, "bin/deskosctl", "HEAD", runner=runner, track_output=track_line("foo", OLDD, NEWD))
-            manifest_after = (root / "resources/platforms/manifests/foo.txt").read_text(encoding="utf-8")
+                tool.prepare(
+                    root,
+                    "bin/deskosctl",
+                    runner=runner,
+                    track_output=track_move("centos-stream-10", image, OLDD, NEWD),
+                )
+            manifest_after = (root / "resources/platforms/manifests/centos-stream-10.txt").read_text(encoding="utf-8")
         self.assertEqual(manifest_after, "alpha\n")
-
-
-WORKFLOW = ROOT / ".github/workflows/track.yml"
-
-
-def publish_script() -> str:
-    lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
-    start = None
-    for index, line in enumerate(lines):
-        if "name: Apply the patch and update the bot branch and pull request" in line:
-            start = index
-            break
-    if start is None:
-        raise AssertionError("publish step not found")
-    cursor = start
-    while not lines[cursor].strip().startswith("run: |"):
-        cursor += 1
-    base_indent = len(lines[cursor]) - len(lines[cursor].lstrip())
-    content_indent = base_indent + 2
-    out = []
-    cursor += 1
-    while cursor < len(lines):
-        line = lines[cursor]
-        if line.strip() and len(line) - len(line.lstrip()) <= base_indent:
-            break
-        out.append(line[content_indent:] if len(line) >= content_indent else "")
-        cursor += 1
-    return "\n".join(out) + "\n"
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "bash and jq required")
@@ -646,6 +785,8 @@ class PublishBranch(unittest.TestCase):
         self.log = self.root / "gh.log"
         self.prs = self.root / "prs.json"
         self.prs.write_text("[]", encoding="utf-8")
+        self.activity = self.root / "activity.json"
+        self.activity.write_text("[]", encoding="utf-8")
         gh = self.fakebin / "gh"
         gh.write_text(
             "#!/bin/sh\n"
@@ -654,6 +795,8 @@ class PublishBranch(unittest.TestCase):
             '  "pr list") cat "$FAKE_PRS" ;;\n'
             '  "pr create") echo "CREATE $*" >> "$FAKE_LOG" ;;\n'
             '  "pr edit") echo "EDIT $3" >> "$FAKE_LOG" ;;\n'
+            '  "api user") echo "$FAKE_LOGIN" ;;\n'
+            '  "api repos/"*) cat "$FAKE_ACTIVITY" ;;\n'
             '  *) echo "unexpected gh $*" >&2; exit 1 ;;\n'
             "esac\n"
         )
@@ -663,6 +806,8 @@ class PublishBranch(unittest.TestCase):
         self.git("config", "user.name", "Human")
         self.git("config", "user.email", "human@example.test")
         (self.work / "README.md").write_text("readme\n", encoding="utf-8")
+        (self.work / "resources/software").mkdir(parents=True)
+        (self.work / "resources/software/deskos.yaml").write_text("artifact old\n", encoding="utf-8")
         (self.work / "resources/platforms").mkdir(parents=True)
         (self.work / "resources/platforms/foo.yaml").write_text("old pin\n", encoding="utf-8")
         (self.work / "resources/platforms/manifests").mkdir(parents=True)
@@ -690,13 +835,40 @@ class PublishBranch(unittest.TestCase):
             capture_output=True,
         )
 
-    def make_patch(self, changes: dict[str, str]) -> None:
+    def configure_human(self, repo: pathlib.Path) -> None:
+        self.git("config", "user.name", "Human", cwd=repo)
+        self.git("config", "user.email", "human@example.test", cwd=repo)
+
+    def configure_bot(self, repo: pathlib.Path) -> None:
+        self.git("config", "user.name", "deskos-track", cwd=repo)
+        self.git("config", "user.email", "track@deskos.org", cwd=repo)
+
+    def secondary_clone(self, name: str) -> pathlib.Path:
+        path = self.root / name
+        self.git("clone", "-q", "-b", "main", str(self.remote), str(path), cwd=self.root)
+        self.configure_human(path)
+        return path
+
+    def make_patch(self, changes: dict[str, str], executable: set[str] | None = None) -> None:
+        executable = executable or set()
+        originally_missing = []
         for relpath, content in changes.items():
             path = self.work / relpath
+            if not path.exists():
+                originally_missing.append(relpath)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
+            if relpath in executable:
+                path.chmod(0o755)
+            if relpath in originally_missing:
+                self.git("add", "-N", "--", relpath)
         self.patch.write_text(self.git("diff", "--binary", "HEAD").stdout, encoding="utf-8")
-        self.git("checkout", "--", ".")
+        for relpath in originally_missing:
+            self.git("reset", "-q", "HEAD", "--", relpath)
+            (self.work / relpath).unlink()
+        for relpath in changes:
+            if relpath not in originally_missing:
+                self.git("checkout", "--", relpath)
 
     def run_publish(self):
         env = dict(os.environ)
@@ -707,6 +879,8 @@ class PublishBranch(unittest.TestCase):
             "PR_TITLE": "chore(pins): track the checksum-pinned resources",
             "FAKE_PRS": str(self.prs),
             "FAKE_LOG": str(self.log),
+            "FAKE_LOGIN": "deskos-bot",
+            "FAKE_ACTIVITY": str(self.activity),
             "GH_TOKEN": "test-token",
         })
         return subprocess.run(
@@ -724,6 +898,11 @@ class PublishBranch(unittest.TestCase):
             capture_output=True,
         )
         return result.stdout.strip() if result.returncode == 0 else ""
+
+    def set_activity(self, actor: str, after: str) -> None:
+        self.activity.write_text(json.dumps([
+            {"actor": {"login": actor}, "after": after, "timestamp": "2026-12-28T00:00:00Z"}
+        ]), encoding="utf-8")
 
     def open_prs(self, *numbers: int, title: str = "chore(pins): track the checksum-pinned resources") -> None:
         self.prs.write_text(json.dumps([
@@ -746,18 +925,77 @@ class PublishBranch(unittest.TestCase):
         log = self.log.read_text(encoding="utf-8")
         self.assertIn("CREATE", log)
         self.assertTrue(self.remote_sha())
-        identify = subprocess.check_output(
+        content = subprocess.check_output(
             ["git", "-C", str(self.remote), "show", "track/pins:resources/platforms/foo.yaml"], text=True
         )
-        self.assertEqual(identify, "new pin\n")
+        self.assertEqual(content, "new pin\n")
         commit = subprocess.check_output(
             ["git", "-C", str(self.remote), "log", "-1", "--format=%an|%ae|%cn|%ce", "track/pins"], text=True
         ).strip()
         self.assertEqual(commit, "deskos-track|track@deskos.org|deskos-track|track@deskos.org")
 
+    def test_artifact_only_and_mixed_patches_are_allowed(self) -> None:
+        self.make_patch({"resources/software/deskos.yaml": "artifact new\n"})
+        result = self.run_publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CREATE", self.log.read_text(encoding="utf-8"))
+        content = subprocess.check_output(
+            ["git", "-C", str(self.remote), "show", "track/pins:resources/software/deskos.yaml"], text=True
+        )
+        self.assertEqual(content, "artifact new\n")
+
+    def test_mixed_artifact_and_platform_patch_is_allowed(self) -> None:
+        self.make_patch({
+            "resources/platforms/foo.yaml": "new pin\n",
+            "resources/software/deskos.yaml": "artifact new\n",
+            "resources/platforms/manifests/foo.txt": "alpha\nbeta\n",
+        })
+        result = self.run_publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        content = subprocess.check_output(
+            ["git", "-C", str(self.remote), "show", "track/pins:resources/software/deskos.yaml"], text=True
+        )
+        self.assertEqual(content, "artifact new\n")
+
+    def test_added_manifest_is_allowed_and_added_resource_yaml_is_rejected(self) -> None:
+        self.make_patch({"resources/platforms/manifests/new.txt": "pkg\n"})
+        result = self.run_publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.remote_sha())
+        self.make_patch({"resources/software/new.yaml": "new\n"})
+        self.git("push", "-q", "origin", "--delete", "track/pins", cwd=self.work)
+        self.log.unlink(missing_ok=True)
+        result = self.run_publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("resource yaml addition", result.stdout + result.stderr)
+
+    def test_executable_addition_is_rejected(self) -> None:
+        self.make_patch({"resources/platforms/manifests/evil.txt": "x\n"}, executable={"resources/platforms/manifests/evil.txt"})
+        result = self.run_publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("non-regular mode", result.stdout + result.stderr)
+        self.assertFalse(self.remote_sha())
+
+    def test_missing_or_empty_artifact_file_is_rejected(self) -> None:
+        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        self.body.write_text("", encoding="utf-8")
+        result = self.run_publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing or empty artifact file", result.stdout + result.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_untracked_file_is_rejected(self) -> None:
+        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        (self.work / "untracked.txt").write_text("unexpected\n", encoding="utf-8")
+        result = self.run_publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("untracked files", result.stdout + result.stderr)
+        self.assertFalse(self.log.exists())
+
     def test_matching_fork_pr_does_not_block_or_receive_push(self) -> None:
         self.prs.write_text(json.dumps([{
             "number": 99,
+            "title": "chore(pins): track the checksum-pinned resources",
             "headRefName": "track/pins",
             "baseRefName": "main",
             "headRepositoryOwner": {"login": "attacker"},
@@ -780,13 +1018,13 @@ class PublishBranch(unittest.TestCase):
         self.assertFalse(self.log.exists())
 
     def test_occupied_branch_without_pr_and_not_in_main_fails(self) -> None:
-        other = self.root / "other"
-        self.git("clone", "-q", "-b", "main", str(self.remote), str(other), cwd=self.root)
+        other = self.secondary_clone("other")
         self.git("checkout", "-qb", "track/pins", cwd=other)
         (other / "resources/platforms/foo.yaml").write_text("human\n", encoding="utf-8")
         self.git("commit", "-qam", "human change", cwd=other)
         self.git("push", "-q", "origin", "track/pins", cwd=other)
         before = self.remote_sha()
+        self.set_activity("deskos-bot", before)
         self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
@@ -796,39 +1034,59 @@ class PublishBranch(unittest.TestCase):
 
     def test_occupied_branch_tip_in_main_without_pr_is_reused(self) -> None:
         self.git("push", "-q", "origin", "HEAD:refs/heads/track/pins")
+        self.set_activity("deskos-bot", self.remote_sha())
         self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
         result = self.run_publish()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("CREATE", self.log.read_text(encoding="utf-8"))
 
-    def test_human_commit_on_open_pr_branch_is_refused(self) -> None:
-        other = self.root / "other"
-        self.git("clone", "-q", "-b", "main", str(self.remote), str(other), cwd=self.root)
+    def test_activity_actor_mismatch_refuses_branch_and_body(self) -> None:
+        other = self.secondary_clone("other")
         self.git("checkout", "-qb", "track/pins", cwd=other)
         (other / "resources/platforms/foo.yaml").write_text("human\n", encoding="utf-8")
         self.git("commit", "-qam", "human change", cwd=other)
         self.git("push", "-q", "origin", "track/pins", cwd=other)
         before = self.remote_sha()
+        self.set_activity("attacker", before)
         self.open_prs(5)
         self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("non-bot commit", result.stdout + result.stderr)
+        self.assertIn("last activity actor is not the PAT login", result.stdout + result.stderr)
         self.assertEqual(self.remote_sha(), before)
+        self.assertFalse(self.log.exists())
+
+    def test_activity_after_mismatch_refuses_branch_and_body(self) -> None:
+        self.git("push", "-q", "origin", "HEAD:refs/heads/track/pins")
+        self.set_activity("deskos-bot", OLDD)
+        self.open_prs(5)
+        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        result = self.run_publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("last activity after does not match remote sha", result.stdout + result.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_missing_activity_refuses_branch_and_body(self) -> None:
+        self.git("push", "-q", "origin", "HEAD:refs/heads/track/pins")
+        self.activity.write_text("[]", encoding="utf-8")
+        self.open_prs(5)
+        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        result = self.run_publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no recorded activity", result.stdout + result.stderr)
         self.assertFalse(self.log.exists())
 
     def test_equal_tree_skips_push_and_updates_body(self) -> None:
         self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
-        other = self.root / "other"
-        self.git("clone", "-q", "-b", "main", str(self.remote), str(other), cwd=self.root)
+        other = self.secondary_clone("other")
         self.git("checkout", "-qb", "track/pins", cwd=other)
         subprocess.run(["git", "-C", str(other), "apply", "--binary", str(self.patch)], check=True)
-        self.git("config", "user.name", "deskos-track", cwd=other)
-        self.git("config", "user.email", "track@deskos.org", cwd=other)
+        self.configure_bot(other)
         self.git("add", "--", "resources/platforms/foo.yaml", cwd=other)
         self.git("commit", "-qm", "bot change", cwd=other)
         self.git("push", "-q", "origin", "track/pins", cwd=other)
         before = self.remote_sha()
+        self.set_activity("deskos-bot", before)
         self.open_prs(8)
         result = self.run_publish()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -837,9 +1095,9 @@ class PublishBranch(unittest.TestCase):
         self.assertIn("EDIT 8", log)
         self.assertNotIn("CREATE", log)
 
-
     def test_open_pr_with_renamed_title_still_matches_exact_head(self) -> None:
         self.git("push", "-q", "origin", "HEAD:refs/heads/track/pins")
+        self.set_activity("deskos-bot", self.remote_sha())
         self.open_prs(7, title="renamed pull request")
         self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
         result = self.run_publish()
@@ -848,10 +1106,50 @@ class PublishBranch(unittest.TestCase):
         self.assertIn("EDIT 7", log)
         self.assertNotIn("CREATE", log)
 
+    def test_advanced_main_with_old_branch_tip_in_full_history(self) -> None:
+        old_main = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("push", "-q", "origin", "HEAD:refs/heads/track/pins")
+        self.set_activity("deskos-bot", old_main)
+        other = self.secondary_clone("other")
+        (other / "README.md").write_text("readme advanced\n", encoding="utf-8")
+        self.git("commit", "-qam", "advance main", cwd=other)
+        self.git("push", "-q", "origin", "main", cwd=other)
+        self.git("fetch", "-q", "origin", "main", cwd=self.work)
+        self.git("reset", "--hard", "FETCH_HEAD", cwd=self.work)
+        self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
+        result = self.run_publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CREATE", self.log.read_text(encoding="utf-8"))
+
+    def test_old_merged_tip_is_reachable_in_full_history_not_shallow(self) -> None:
+        old_main = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("push", "-q", "origin", "HEAD:refs/heads/track/pins")
+        other = self.secondary_clone("other")
+        (other / "README.md").write_text("readme advanced\n", encoding="utf-8")
+        self.git("commit", "-qam", "advance main", cwd=other)
+        self.git("push", "-q", "origin", "main", cwd=other)
+        full = self.root / "full"
+        shallow = self.root / "shallow"
+        self.git("clone", "-q", "-b", "main", str(self.remote), str(full), cwd=self.root)
+        self.git("clone", "-q", "--depth", "1", "-b", "main", "file://" + str(self.remote), str(shallow), cwd=self.root)
+        full_check = subprocess.run(
+            ["git", "-C", str(full), "merge-base", "--is-ancestor", old_main, "HEAD"],
+            text=True, capture_output=True,
+        )
+        shallow_check = subprocess.run(
+            ["git", "-C", str(shallow), "merge-base", "--is-ancestor", old_main, "HEAD"],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(full_check.returncode, 0, full_check.stderr)
+        self.assertNotEqual(shallow_check.returncode, 0)
+
+    def test_publish_checkout_fetches_full_history(self) -> None:
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("persist-credentials: false\n          fetch-depth: 0", text)
+
     def test_concurrent_branch_creation_is_rejected_by_empty_lease(self) -> None:
         self.make_patch({"resources/platforms/foo.yaml": "new pin\n"})
-        race = self.root / "race"
-        self.git("clone", "-q", "-b", "main", str(self.remote), str(race), cwd=self.root)
+        race = self.secondary_clone("race")
         real_git = shutil.which("git")
         wrapper = self.fakebin / "git"
         wrapper.write_text(
@@ -865,7 +1163,6 @@ class PublishBranch(unittest.TestCase):
             'exec "$REAL_GIT" "$@"\n'
         )
         wrapper.chmod(0o755)
-        old = os.environ.get("REAL_GIT")
         env = dict(os.environ)
         env.update({
             "PATH": str(self.fakebin) + os.pathsep + env.get("PATH", ""),
@@ -874,19 +1171,15 @@ class PublishBranch(unittest.TestCase):
             "PR_TITLE": "chore(pins): track the checksum-pinned resources",
             "FAKE_PRS": str(self.prs),
             "FAKE_LOG": str(self.log),
+            "FAKE_LOGIN": "deskos-bot",
+            "FAKE_ACTIVITY": str(self.activity),
             "GH_TOKEN": "test-token",
             "REAL_GIT": real_git or "git",
             "RACE_REPO": str(race),
         })
-        try:
-            result = subprocess.run(
-                ["bash", "-c", publish_script()], cwd=self.work, env=env, text=True, capture_output=True
-            )
-        finally:
-            if old is None:
-                os.environ.pop("REAL_GIT", None)
-            else:
-                os.environ["REAL_GIT"] = old
+        result = subprocess.run(
+            ["bash", "-c", publish_script()], cwd=self.work, env=env, text=True, capture_output=True
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("stale info", result.stdout + result.stderr)
         self.assertFalse(self.log.exists())
@@ -895,7 +1188,7 @@ class PublishBranch(unittest.TestCase):
         self.make_patch({"README.md": "changed\n"})
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("outside track allowlist", result.stderr)
+        self.assertIn("outside track allowlist", result.stdout + result.stderr)
         self.assertEqual((self.work / "README.md").read_text(encoding="utf-8"), "readme\n")
         self.assertFalse(self.log.exists())
 

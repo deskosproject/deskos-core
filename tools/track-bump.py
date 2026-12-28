@@ -4,18 +4,33 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import io
 import json
 import pathlib
 import re
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 
 ENTITLED_PLATFORMS = {"rhel-10"}
 PACKAGE_RAW_PATH = "/tmp/deskos-track-packages.raw"
+GROUP_FLAGS = [
+    "--mount=type=tmpfs,target=/var/lib/rhsm",
+    "--mount=type=tmpfs,target=/var/log/rhsm",
+]
+GROUP_RUN_RE = re.compile(
+    r"^if \[ -e /etc/yum\.repos\.d/redhat\.repo \]; then echo 'refusing to run dnf: /etc/yum\.repos\.d/redhat\.repo already exists' >&2; exit 1; fi"
+    r"\s+&&\s+dnf -y group install(?:\s+'[^']+')+\s+&&\s+dnf clean all\s+&&\s+rm -f /etc/yum\.repos\.d/redhat\.repo$"
+)
+IMAGE_DIRS_RE = re.compile(
+    r"^set -eu;\s+for d in(?P<dirs>(?:\s+'[^']+')+);\s+do\s+if \[ -L \"\$d\" \]; then rm \"\$d\"; fi;\s+"
+    r"if \[ -e \"\$d\" \] && \[ ! -d \"\$d\" \]; then echo \"\$d is not a directory\" >&2; exit 1; fi;\s+mkdir -p \"\$d\";\s+done$"
+)
+SYSTEM_GROUP_ITEM = re.compile(
+    r"if getent group (?P<name>\S+) >/dev/null 2>&1; then\s+"
+    r"\[ \"\$\(getent group (?P=name) \| cut -d: -f3\)\" = (?P<gid>\d+) \] \|\| \{ echo 'group (?P=name) exists with another gid' >&2; exit 1; \};\s+"
+    r"else groupadd -g (?P=gid) (?P=name); fi;"
+)
 GENERATED_COMMENT = re.compile(
     r"^#\s+\S+\s+(?:index|linux/amd64),\s+resolved\s+\d{4}-\d{2}-\d{2}(?:,\s+version\s+.+)?\.$"
 )
@@ -27,8 +42,11 @@ MEASUREMENT_PATTERNS = (
 )
 BASE_OBJECT = re.compile(r'("base"\s*:\s*\{)([^{}]*)(\})', re.S)
 BASE_DIGEST = re.compile(r'("digest"\s*:\s*")(sha256:[0-9a-f]{64})(")')
-TRACK_TYPE_LINE = re.compile(
-    r"(?:^|/)resources/platforms/([^/]+)\.yaml:\d+ .* upstream has (sha256:[0-9a-f]{64}) \((index|linux/amd64)(?:,|\))"
+TRACK_VERIFY_RE = re.compile(
+    r"^(?P<path>\S*resources/platforms/(?P<name>[^/\s]+)\.yaml):\d+ (?P<image>\S+) (?P<digest>sha256:[0-9a-f]{64}) ok$"
+)
+TRACK_UPSTREAM_RE = re.compile(
+    r"^(?P<path>\S*resources/platforms/(?P<name>[^/\s]+)\.yaml):\d+ (?P<image>\S+) upstream has (?P<digest>sha256:[0-9a-f]{64}) \((?P<type>index|linux/amd64)(?:, version [^)]*)?\)(?: needs-entitled-confirmation)?$"
 )
 
 
@@ -40,19 +58,29 @@ class PlatformData:
     manifest: str | None
     manifest_names: list[str]
     entitled: bool
+    image_owned_dirs: list[str] = dataclasses.field(default_factory=list)
+    system_groups: list[tuple[str, int]] = dataclasses.field(default_factory=list)
+    has_repos: bool = False
 
 
 @dataclasses.dataclass
 class PlatformChange:
     pin: PlatformData
     old_digest: str
-    old_manifest_names: list[str]
     digest_type: str
     from_ref: str = ""
 
     @property
     def needs_entitled(self) -> bool:
         return self.pin.entitled
+
+
+@dataclasses.dataclass
+class TrackMove:
+    name: str
+    old_digest: str
+    new_digest: str
+    digest_type: str
 
 
 @dataclasses.dataclass
@@ -168,6 +196,18 @@ def plan_platform(
                 raise ValueError(
                     f"plan packageManifest does not match {manifest_rel}; the plan does not expose the declared path"
                 )
+    raw_dirs = artifact.get("imageOwnedDirs") or []
+    if not isinstance(raw_dirs, list) or not all(isinstance(item, str) and item for item in raw_dirs):
+        raise ValueError(f"plan imageOwnedDirs for {platform_name} is not a list of paths")
+    raw_groups = artifact.get("systemGroups") or []
+    if not isinstance(raw_groups, list):
+        raise ValueError(f"plan systemGroups for {platform_name} is not a list")
+    system_groups: list[tuple[str, int]] = []
+    for item in raw_groups:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not isinstance(item.get("gid"), int):
+            raise ValueError(f"plan systemGroups for {platform_name} is malformed")
+        system_groups.append((item["name"], item["gid"]))
+    has_repos = bool(artifact.get("rpmRepositories") or artifact.get("aptRepositories"))
     return PlatformData(
         name=platform_name,
         image=image,
@@ -175,84 +215,37 @@ def plan_platform(
         manifest=manifest_rel,
         manifest_names=manifest_names,
         entitled=platform_name in ENTITLED_PLATFORMS,
+        image_owned_dirs=list(raw_dirs),
+        system_groups=system_groups,
+        has_repos=has_repos,
     )
 
 
-def archive_old_resources(root: pathlib.Path, base_ref: str, destination: pathlib.Path) -> pathlib.Path:
-    result = subprocess.run(
-        ["git", "-C", str(root), "archive", base_ref, "resources"],
-        capture_output=True,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.decode("utf-8", "replace").strip() or "git archive failed")
-    with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:") as archive:
-        try:
-            archive.extractall(path=destination, filter="data")
-        except TypeError:
-            archive.extractall(path=destination)
-    return destination / "resources"
-
-
-def detect_moved_platforms(
-    root: pathlib.Path,
-    base_ref: str,
-    deskosctl: str,
-    runner=run_command,
-) -> list[PlatformChange]:
-    result = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(root),
-            "diff",
-            "--name-only",
-            "--diff-filter=M",
-            "-z",
-            base_ref,
-            "--",
-            "resources/platforms",
-        ],
-        text=True,
-        capture_output=True,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or "git diff failed")
-    names = []
-    for relpath in sorted(p for p in result.stdout.split("\0") if p):
-        parts = pathlib.PurePosixPath(relpath).parts
-        if len(parts) == 3 and parts[0] == "resources" and parts[1] == "platforms" and parts[2].endswith(".yaml"):
-            names.append(parts[2][:-5])
-    if not names:
-        return []
-    with tempfile.TemporaryDirectory() as tmp:
-        old_resources = archive_old_resources(root, base_ref, pathlib.Path(tmp))
-        changes = []
-        for name in names:
-            old_pin = plan_platform(deskosctl, old_resources, name, runner, root)
-            new_pin = plan_platform(deskosctl, root / "resources", name, runner, root)
-            if old_pin.digest != new_pin.digest:
-                changes.append(
-                    PlatformChange(
-                        pin=new_pin,
-                        old_digest=old_pin.digest,
-                        old_manifest_names=old_pin.manifest_names,
-                        digest_type="",
-                    )
-                )
-        return changes
-
-
-def digest_types_from_track(text: str) -> dict[str, str]:
-    types: dict[str, str] = {}
+def track_moves_from_output(text: str) -> list[TrackMove]:
+    pinned: dict[str, str] = {}
+    moved: dict[str, tuple[str, str]] = {}
     for line in text.splitlines():
-        match = TRACK_TYPE_LINE.search(line)
-        if not match:
+        match = TRACK_VERIFY_RE.match(line)
+        if match:
+            name, digest = match.group("name"), match.group("digest")
+            if name in pinned and pinned[name] != digest:
+                raise ValueError(f"track output has conflicting pinned digests for {name}")
+            pinned[name] = digest
             continue
-        name, _, digest_type = match.groups()
-        if name in types and types[name] != digest_type:
-            raise ValueError(f"track output has conflicting digest types for {name}")
-        types[name] = digest_type
-    return types
+        match = TRACK_UPSTREAM_RE.match(line)
+        if match:
+            name = match.group("name")
+            value = (match.group("digest"), match.group("type"))
+            if name in moved and moved[name] != value:
+                raise ValueError(f"track output has conflicting upstream digests for {name}")
+            moved[name] = value
+    moves = []
+    for name in sorted(moved):
+        if name not in pinned:
+            raise ValueError(f"track output lacks the pinned digest for {name}")
+        new_digest, digest_type = moved[name]
+        moves.append(TrackMove(name=name, old_digest=pinned[name], new_digest=new_digest, digest_type=digest_type))
+    return moves
 
 
 def load_matrix(root: pathlib.Path) -> dict[str, pathlib.Path]:
@@ -309,7 +302,7 @@ def update_exception_text(text: str, pin: PlatformData, old_digest: str, from_re
     if base.get("image") != pin.image:
         raise ValueError(f"exception base.image is {base.get('image')!r}, platform pins {pin.image!r}")
     updated = update_base_digest_text(text, old_digest, pin.digest)
-    updated_base = (json.loads(updated).get("base") or {})
+    updated_base = json.loads(updated).get("base") or {}
     if f"{updated_base.get('image')}@{updated_base.get('digest')}" != from_ref:
         raise ValueError(f"updated exception record does not match rendered FROM {from_ref}")
     return updated
@@ -351,61 +344,89 @@ def parse_instructions(text: str) -> list[Instruction]:
     return instructions
 
 
-def is_group_command(command: str) -> bool:
-    return re.search(r"\bgroup install\b", command) is not None
+def parse_image_dirs_command(command: str) -> list[str] | None:
+    match = IMAGE_DIRS_RE.fullmatch(command)
+    if not match:
+        return None
+    return re.findall(r"'([^']+)'", match.group("dirs"))
 
 
-def is_image_dir_command(command: str) -> bool:
-    return command.lstrip().startswith("set -eu;") and "for d in" in command and "mkdir -p" in command and "[ -L" in command
+def parse_system_groups_command(command: str) -> list[tuple[str, int]] | None:
+    if not command.startswith("set -eu;"):
+        return None
+    rest = command[len("set -eu;"):].strip()
+    if not rest.endswith("true"):
+        return None
+    rest = rest[:-4].strip()
+    groups = []
+    position = 0
+    while position < len(rest):
+        match = SYSTEM_GROUP_ITEM.match(rest, position)
+        if not match:
+            return None
+        groups.append((match.group("name"), int(match.group("gid"))))
+        position = match.end()
+        while position < len(rest) and rest[position].isspace():
+            position += 1
+    return groups or None
 
 
-def is_system_group_command(command: str) -> bool:
-    return "getent group" in command and "groupadd -g" in command
-
-
-def is_repos_copy(command: str) -> bool:
-    return re.fullmatch(r"\S+/ /", command) is not None
-
-
-def manifest_containerfile(text: str) -> tuple[str, str]:
-    lines = text.splitlines()
+def manifest_containerfile(text: str, plan: PlatformData | None = None) -> tuple[str, str]:
     instructions = parse_instructions(text)
-    if not instructions:
-        raise ValueError("rendered Containerfile is empty")
-    from_ref = None
-    state = "from"
-    group = None
-    for instruction in instructions:
-        if from_ref is None:
-            if instruction.keyword != "FROM":
-                raise ValueError("rendered Containerfile must begin with FROM")
-            from_ref = instruction.command.split()[0]
-            state = "after_from"
-            continue
-        if instruction.keyword == "RUN" and is_group_command(instruction.command):
-            group = instruction
-            break
-        if instruction.keyword == "RUN" and is_image_dir_command(instruction.command):
+    if not instructions or instructions[0].keyword != "FROM":
+        raise ValueError("rendered Containerfile must begin with FROM")
+    from_ref = instructions[0].command.split()[0]
+    candidates = [index for index, item in enumerate(instructions) if item.keyword == "RUN" and "group install" in item.command]
+    if not candidates:
+        raise ValueError("package group transaction not found in rendered Containerfile")
+    if len(candidates) > 1:
+        raise ValueError("multiple package group RUN instructions in rendered Containerfile")
+    group_index = candidates[0]
+    group = instructions[group_index]
+    if group.flags != GROUP_FLAGS or not GROUP_RUN_RE.fullmatch(group.command):
+        raise ValueError("unrecognized dnf package group RUN in rendered Containerfile")
+    state = "after_from"
+    image_dirs = None
+    system_groups = None
+    repos_copy = False
+    for instruction in instructions[1:group_index]:
+        dirs = None
+        groups = None
+        if instruction.keyword == "RUN" and instruction.flags == []:
+            dirs = parse_image_dirs_command(instruction.command)
+            groups = parse_system_groups_command(instruction.command)
+        if dirs is not None:
             if state != "after_from":
                 raise ValueError(f"image directory setup is out of order at line {instruction.start + 1}")
             state = "image_dirs"
+            image_dirs = dirs
             continue
-        if instruction.keyword == "COPY" and is_repos_copy(instruction.command):
+        if instruction.keyword == "COPY" and instruction.flags == [] and instruction.command == "repos/ /":
             if state not in ("after_from", "image_dirs"):
                 raise ValueError(f"repository COPY is out of order at line {instruction.start + 1}")
             state = "repos"
+            repos_copy = True
             continue
-        if instruction.keyword == "RUN" and is_system_group_command(instruction.command):
+        if groups is not None:
             if state not in ("after_from", "image_dirs", "repos"):
                 raise ValueError(f"system group setup is out of order at line {instruction.start + 1}")
             state = "system_groups"
+            system_groups = groups
             continue
-        raise ValueError(f"unrecognized instruction before package groups: {instruction.keyword} at line {instruction.start + 1}")
-    if group is None:
-        raise ValueError("package group transaction not found in rendered Containerfile")
-    prefix = "\n".join(lines[: group.end + 1])
-    inventory = f"RUN set -eu; rpm -qa --qf '%{{NAME}}\\n' > {PACKAGE_RAW_PATH}"
-    return from_ref, prefix + "\n\n" + inventory + "\n"
+        raise ValueError(f"unrecognized prerequisite instruction before package groups: {instruction.keyword} at line {instruction.start + 1}")
+    if plan is not None:
+        if (image_dirs is not None) != bool(plan.image_owned_dirs) or (image_dirs or []) != plan.image_owned_dirs:
+            raise ValueError("rendered image directory setup does not match the plan")
+        if (system_groups is not None) != bool(plan.system_groups) or (system_groups or []) != plan.system_groups:
+            raise ValueError("rendered system groups do not match the plan")
+        if repos_copy != plan.has_repos:
+            raise ValueError("rendered repository COPY does not match the plan")
+    lines = text.splitlines(keepends=True)
+    prefix = "".join(lines[: group.end + 1])
+    if not prefix.endswith("\n"):
+        prefix += "\n"
+    inventory = f"RUN set -eu; rpm -qa --qf '%{{NAME}}\\n' > {PACKAGE_RAW_PATH}\n"
+    return from_ref, prefix + "\n" + inventory
 
 
 def render_context(
@@ -435,15 +456,10 @@ def render_context(
     return ctx, read_raw_text(ctx / "Containerfile")
 
 
-def render_from_ref(
-    root: pathlib.Path,
-    platform_name: str,
-    deskosctl: str,
-    runner,
-) -> str:
+def render_from_ref(root: pathlib.Path, pin: PlatformData, deskosctl: str, runner) -> str:
     with tempfile.TemporaryDirectory() as tmp:
-        _, text = render_context(root, platform_name, deskosctl, runner, pathlib.Path(tmp))
-        from_ref, _ = manifest_containerfile(text)
+        _, text = render_context(root, pin.name, deskosctl, runner, pathlib.Path(tmp))
+        from_ref, _ = manifest_containerfile(text, pin)
         return from_ref
 
 
@@ -483,7 +499,7 @@ def build_manifest(
     with tempfile.TemporaryDirectory() as tmp:
         tmp_root = pathlib.Path(tmp)
         ctx, containerfile = render_context(root, pin.name, deskosctl, runner, tmp_root)
-        from_ref, truncated = manifest_containerfile(containerfile)
+        from_ref, truncated = manifest_containerfile(containerfile, pin)
         expected = f"{pin.image}@{pin.digest}"
         if from_ref != expected:
             raise RuntimeError(f"rendered FROM {from_ref} does not match {expected}")
@@ -521,6 +537,31 @@ def build_manifest(
             removed=removed,
             from_ref=from_ref,
         )
+
+
+def replay_manifest(
+    root: pathlib.Path,
+    deskosctl: str,
+    platform: str,
+    runner=run_command,
+    sleep_fn=time.sleep,
+) -> ManifestResult:
+    root = pathlib.Path(root).resolve()
+    matrix = load_matrix(root)
+    if platform in ENTITLED_PLATFORMS:
+        raise ValueError(f"{platform} needs entitled credentials and cannot be rebuilt in Core")
+    if platform not in matrix:
+        raise ValueError(f"unknown published platform {platform}")
+    pin = plan_platform(deskosctl, root / "resources", platform, runner, root)
+    if not pin.manifest:
+        raise ValueError(f"{platform} has no packageManifest")
+    change = PlatformChange(pin=pin, old_digest=pin.digest, digest_type="")
+    result = build_manifest(root, change, deskosctl, runner, sleep_fn)
+    current = read_raw_text(result.path)
+    if current != result.new_text:
+        added, removed = manifest_diff(parse_manifest(current), parse_manifest(result.new_text))
+        raise ValueError(f"manifest {pin.manifest} differs from rebuild: added={added} removed={removed}")
+    return result
 
 
 def prose_to_recheck(text: str) -> list[tuple[int, str]]:
@@ -601,7 +642,6 @@ def build_pr_body(
 def prepare(
     root: pathlib.Path,
     deskosctl: str,
-    base_ref: str = "HEAD",
     body_out: pathlib.Path | None = None,
     runner=run_command,
     track_output: str = "",
@@ -609,13 +649,29 @@ def prepare(
 ) -> tuple[list[PlatformChange], dict[str, tuple[list[str], list[str]]], str]:
     root = pathlib.Path(root).resolve()
     matrix = load_matrix(root)
-    changes = detect_moved_platforms(root, base_ref, deskosctl, runner)
-    if changes:
-        types = digest_types_from_track(track_output)
-        for change in changes:
-            if change.pin.name not in types:
-                raise ValueError(f"track output has no digest type for {change.pin.name}")
-            change.digest_type = types[change.pin.name]
+    moves = track_moves_from_output(track_output)
+    changes = []
+    for move in moves:
+        if move.name in ENTITLED_PLATFORMS:
+            pin = PlatformData(
+                name=move.name,
+                image="",
+                digest=move.new_digest,
+                manifest=None,
+                manifest_names=[],
+                entitled=True,
+            )
+        else:
+            if move.name not in matrix:
+                raise ValueError(f"image publish matrix has no exception record for published platform {move.name}")
+            pin = plan_platform(deskosctl, root / "resources", move.name, runner, root)
+            if pin.entitled:
+                raise ValueError(f"{move.name} must not be planned as a public platform")
+            if pin.digest != move.new_digest:
+                raise ValueError(f"plan digest {pin.digest} does not match track output {move.new_digest}")
+        changes.append(
+            PlatformChange(pin=pin, old_digest=move.old_digest, digest_type=move.digest_type)
+        )
     manifest_results: dict[str, ManifestResult] = {}
     manifest_diffs: dict[str, tuple[list[str], list[str]]] = {}
     for change in changes:
@@ -627,7 +683,7 @@ def prepare(
             manifest_diffs[change.pin.name] = (result.added, result.removed)
             change.from_ref = result.from_ref
         else:
-            change.from_ref = render_from_ref(root, change.pin.name, deskosctl, runner)
+            change.from_ref = render_from_ref(root, change.pin, deskosctl, runner)
     staged_exceptions: list[tuple[pathlib.Path, str]] = []
     for change in changes:
         if change.needs_entitled:
@@ -664,28 +720,32 @@ def main(argv: list[str] | None = None) -> int:
     prep = sub.add_parser("prepare")
     prep.add_argument("--root", default=".")
     prep.add_argument("--deskosctl", default="bin/deskosctl")
-    prep.add_argument("--base-ref", default="HEAD")
     prep.add_argument("--body-out")
     prep.add_argument("--track-output", default="")
+    replay = sub.add_parser("replay")
+    replay.add_argument("--root", default=".")
+    replay.add_argument("--deskosctl", default="bin/deskosctl")
+    replay.add_argument("--platform", required=True)
     args = parser.parse_args(argv)
-    track_output = ""
-    if args.track_output:
-        track_output = read_raw_text(pathlib.Path(args.track_output))
     try:
-        changes, _, _ = prepare(
-            pathlib.Path(args.root),
-            args.deskosctl,
-            args.base_ref,
-            pathlib.Path(args.body_out) if args.body_out else None,
-            track_output=track_output,
-        )
+        if args.command == "prepare":
+            track_output = read_raw_text(pathlib.Path(args.track_output)) if args.track_output else ""
+            changes, _, _ = prepare(
+                pathlib.Path(args.root),
+                args.deskosctl,
+                pathlib.Path(args.body_out) if args.body_out else None,
+                track_output=track_output,
+            )
+            if not changes:
+                print("no platform digest moved")
+            for change in changes:
+                print(f"{change.pin.name}: {change.old_digest} -> {change.pin.digest} ({change.digest_type})")
+        else:
+            result = replay_manifest(pathlib.Path(args.root), args.deskosctl, args.platform)
+            print(f"{args.platform}: manifest matches {result.from_ref}")
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    if not changes:
-        print("no platform digest moved")
-    for change in changes:
-        print(f"{change.pin.name}: {change.old_digest} -> {change.pin.digest} ({change.digest_type})")
     return 0
 
 
