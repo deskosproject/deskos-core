@@ -408,12 +408,33 @@ spec:
 	if err := os.WriteFile(rules, []byte("images:\n  - match: registry.redhat.io/rhel10/rhel-bootc\n    digest: linux/amd64\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	code, out, errOut := runCLI("track", "--fresh", "--write", "--rules", rules, dir)
+	movesOut := filepath.Join(t.TempDir(), "dir with space", "moves.json")
+	if err := os.MkdirAll(filepath.Dir(movesOut), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := runCLI("track", "--fresh", "--write", "--moves-out", movesOut, "--rules", rules, dir)
 	if code != exitOK {
 		t.Fatalf("exit %d: %s\n%s", code, out, errOut)
 	}
 	if !strings.Contains(out, "needs-entitled-confirmation") {
 		t.Fatalf("output lacks the confirmation marker: %s", out)
+	}
+	movesJSON, err := os.ReadFile(movesOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var moves []map[string]any
+	if err := json.Unmarshal(movesJSON, &moves); err != nil {
+		t.Fatalf("moves JSON: %v\n%s", err, movesJSON)
+	}
+	if len(moves) != 1 {
+		t.Fatalf("moves = %s", movesJSON)
+	}
+	if moves[0]["kind"] != "platform" || moves[0]["name"] != "rhel-demo" ||
+		moves[0]["image"] != "registry.redhat.io/rhel10/rhel-bootc:10.3" ||
+		moves[0]["old_value"] != oldDigest || moves[0]["new_value"] != newDigest ||
+		moves[0]["digest_type"] != "linux/amd64" || moves[0]["needs_entitled_confirmation"] != true {
+		t.Fatalf("unexpected move: %s", movesJSON)
 	}
 	after, err := os.ReadFile(path)
 	if err != nil {
