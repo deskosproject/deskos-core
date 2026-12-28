@@ -101,16 +101,18 @@ Everything else stays byte for byte.
 
 ## The weekly workflow
 
-`track.yml` runs on Monday, or on dispatch: it builds the tool, runs
-`track --fresh --write --rules track.yaml resources`, regenerates the goldens, and
-opens one pull request with **a commit per resource** and the goldens in a commit
-of their own. A RHEL digest change adds `needs-entitled-confirmation` to that
-pull request. Nothing is published and nothing is merged.
+`track.yml` runs weekly, or on dispatch: it builds the tool, runs
+`track --fresh --write --rules track.yaml resources`, regenerates the package
+manifests for moved platforms from the rendered Containerfile, updates only
+`base.digest` in each platform's exception record, regenerates the goldens, and
+opens or force-updates one pull request with the resources, manifests,
+exceptions and goldens. The body lists moved pins, manifest name diffs and
+`Prose to recheck`; a RHEL change adds `needs-entitled-confirmation`. Nothing is
+published and nothing is merged.
 
 Two things a reviewer should know:
 
-- a bundle opened with `GITHUB_TOKEN` does not trigger other workflows, so its
-  checks run only when a person re-runs or pushes to it. Do not merge it without
-  a green `make check` or a re-run `validate`;
+- the pull request is pushed with `RENOVATE_TOKEN` so its checks run; the token
+  cannot write `.github/workflows`, which the bump never changes;
 - if a candidate asset is missing or has no hash or digest, the pin is reported
   and left alone rather than moved on an assumption.

@@ -1,7 +1,7 @@
 name: track
 
 # Weekly: resolve the checksum-pinned resources against upstream, move the ones
-# the curated list covers, and open one pull request with a commit per resource.
+# the curated list covers, and open or update one pull request with all changes.
 # A person reviews and merges; nothing is published from here.
 #
 # The pins live in resources, where Renovate cannot see them: a BinaryArtifact
@@ -9,8 +9,13 @@ name: track
 # one is a decision, not a dependency bump.
 on:
   schedule:
-    - cron: '17 5 * * 1'
+    - cron: '17 5 * * 2'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Run the bump and print the PR body without pushing or opening a pull request
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -22,12 +27,20 @@ concurrency:
 
 jobs:
   track:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          token: ${{ secrets.RENOVATE_TOKEN }}
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: go.mod
+
+      - name: Install podman
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends podman >/dev/null
 
       - name: Build the tool
         run: go build -o bin/deskosctl ./cmd/deskosctl
@@ -39,63 +52,55 @@ jobs:
           set -o pipefail
           ./bin/deskosctl track --fresh --write --rules track.yaml resources | tee "$RUNNER_TEMP/track.out"
 
+      - name: Regenerate manifests, update exception base digests and build the PR body
+        run: |
+          python3 tools/track-bump.py prepare --root . \
+            --deskosctl "$PWD/bin/deskosctl" --base-ref HEAD \
+            --body-out "$RUNNER_TEMP/body.md"
+
       - name: Regenerate the goldens the new pins change
-        # A moved pin changes the rendered plan, so the goldens move with it. This
-        # is its own commit in the bundle: a reviewer reads it as a consequence.
         run: go test ./internal/compiler -update
 
-      - name: Open one pull request with a commit per resource
+      - name: Show the pull request body in a dry run
+        if: ${{ inputs.dry_run }}
+        run: cat "$RUNNER_TEMP/body.md"
+
+      - name: Open or update one pull request with a commit per resource
+        if: ${{ !inputs.dry_run }}
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
         run: |
           set -euo pipefail
           if git diff --quiet; then
             echo "no pin moved"
             exit 0
           fi
-          branch="track/pins-$(date -u +%Y%m%d)"
+          title="chore(pins): track the checksum-pinned resources"
           git config user.name "deskos-track"
           git config user.email "track@deskos.org"
-          git checkout -b "$branch"
-          # One commit per file, so a reviewer can read or drop each resource on
-          # its own; the goldens follow in a commit of their own.
           for f in $(git diff --name-only -- 'resources/*.yaml' 'resources/**/*.yaml'); do
             git add "$f"
             git commit -m "chore(pins): track $(basename "$f")"
           done
+          for f in $(git diff --name-only -- 'resources/platforms/manifests/*.txt' 'tests/supply-chain/exceptions*.json'); do
+            git add "$f"
+            git commit -m "chore(pins): update $(basename "$f")"
+          done
           git add -A
           git commit -m "test(compiler): regenerate goldens for the moved pins" || true
-          git push -u origin "$branch"
-          confirmation=""
-          if grep -q 'needs-entitled-confirmation' "$RUNNER_TEMP/track.out"; then
-            confirmation="$(grep 'needs-entitled-confirmation' "$RUNNER_TEMP/track.out")"
+          existing="$(gh pr list --state open --base main --limit 100 \
+            --json number,headRefName,title |
+            jq -r --arg title "$title" '.[] | select(.title == $title) | "\(.number) \(.headRefName)"' |
+            head -n 1)"
+          if [ -n "$existing" ]; then
+            number="${existing%% *}"
+            branch="${existing#* }"
+            git checkout -B "$branch"
+            git push --force -u origin "$branch"
+            gh pr edit "$number" --body-file "$RUNNER_TEMP/body.md"
+          else
+            branch="track/pins"
+            git checkout -B "$branch"
+            git push --force -u origin "$branch"
+            gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/body.md"
           fi
-          body="$(cat <<'EOF'
-          Resolved every checksum-pinned resource against upstream and moved the
-          ones `track.yaml` covers. One commit per resource, then the goldens.
-
-          What a reviewer checks:
-
-          - every moved pin names a newer release than the one it replaced;
-          - the sha256 is the bytes of the new asset, not a copy of the old one;
-          - the scheme changes nothing else: no kind, field or Plan shape.
-
-          Opened by `track.yml`. It never publishes and never merges.
-          EOF
-          )"
-          if [ -n "$confirmation" ]; then
-            body="$body
-
-          ## Entitled confirmation
-
-          The RHEL base digest moved and is marked needs-entitled-confirmation:
-
-          \`\`\`
-          $confirmation
-          \`\`\`
-
-          A downstream organization's entitled build must confirm it before merge."
-          fi
-          gh pr create --base main --head "$branch" \
-            --title "chore(pins): track the checksum-pinned resources" \
-            --body "$body"
