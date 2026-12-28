@@ -102,15 +102,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-// cmdTrack checks every checksum-pinned resource against what upstream serves.
-// It is a maintenance command: it reads the network, never writes a resource,
-// and its answers are for a person to act on. Moving a pin stays a reviewed
-// change.
+// cmdTrack checks checksum-pinned artifacts and platform image digests against
+// upstream. With --write it moves only the pins the curated rules cover and
+// leaves the change for a person to review.
 func cmdTrack(args []string, stdout io.Writer) error {
 	fs := newFlags("track")
-	fresh := fs.Bool("fresh", false, "also ask GitHub whether a newer release exists")
-	write := fs.Bool("write", false, "move the pins that resolve to a newer release")
-	rulesPath := fs.String("rules", "track.yaml", "curated tag-to-version rules")
+	fresh := fs.Bool("fresh", false, "also resolve newer releases and platform image tags")
+	write := fs.Bool("write", false, "move the pins that resolve to a newer release or digest")
+	rulesPath := fs.String("rules", "track.yaml", "curated release and platform image rules")
 	token := os.Getenv("GITHUB_TOKEN")
 	roots, err := parse(fs, args)
 	if err != nil {
@@ -120,19 +119,21 @@ func cmdTrack(args []string, stdout io.Writer) error {
 		return usageError{"track needs at least one resource root"}
 	}
 	var rules []track.Rule
+	var images []track.ImageRule
 	if *write || *fresh {
-		// A newer release is only a candidate when the list says how to read its
-		// version. Without the file the check still verifies hashes.
+		// A newer release or digest is only a candidate when the list says how to
+		// resolve it. Without the file the check still verifies hashes and digests.
 		if _, statErr := os.Stat(*rulesPath); statErr == nil {
-			rules, err = track.LoadRules(*rulesPath)
-			if err != nil {
-				return err
+			cfg, loadErr := track.LoadConfig(*rulesPath)
+			if loadErr != nil {
+				return loadErr
 			}
+			rules, images = cfg.Rules, cfg.Images
 		} else if *write {
 			return usageError{"--write needs " + *rulesPath}
 		}
 	}
-	results, err := track.Check(roots, track.Options{Fresh: *fresh, Token: token, Rules: rules})
+	results, err := track.Check(roots, track.Options{Fresh: *fresh, Token: token, Rules: rules, Images: images})
 	if err != nil {
 		return err
 	}
@@ -143,6 +144,29 @@ func cmdTrack(args []string, stdout io.Writer) error {
 	var drifted int
 	for _, r := range results {
 		where := fmt.Sprintf("%s:%d", r.Pin.File, r.Pin.VersionLine())
+		if r.Pin.Kind == track.ImagePin {
+			if r.DigestErr != nil {
+				drifted++
+				fmt.Fprintf(stdout, "%s %s %s DIGEST MISSING: %v\n", where, r.Pin.Image, r.Pin.Digest, r.DigestErr)
+			} else {
+				fmt.Fprintf(stdout, "%s %s %s ok\n", where, r.Pin.Image, r.Pin.Digest)
+			}
+			if r.FreshErr != nil {
+				fmt.Fprintf(stdout, "%s %s upstream unknown: %v\n", where, r.Pin.Image, r.FreshErr)
+			} else if r.Movable() {
+				drifted++
+				version := ""
+				if r.LatestVersionLabel != "" {
+					version = ", version " + r.LatestVersionLabel
+				}
+				fmt.Fprintf(stdout, "%s %s upstream has %s (%s%s)\n", where, r.Pin.Image, r.LatestDigest, r.LatestDigestType, version)
+			} else if r.LatestDigest != "" {
+				fmt.Fprintf(stdout, "%s %s up to date at %s (%s)\n", where, r.Pin.Image, r.Pin.Digest, r.LatestDigestType)
+			} else if r.Note != "" {
+				fmt.Fprintf(stdout, "%s %s: %s\n", where, r.Pin.Image, r.Note)
+			}
+			continue
+		}
 		switch {
 		case r.HashErr != nil:
 			drifted++

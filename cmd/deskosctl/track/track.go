@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -29,16 +30,29 @@ type scalar struct {
 	style yaml.Style
 }
 
+// PinKind tells a checksum-pinned artifact from a Platform image pin.
+type PinKind int
+
+const (
+	// ArtifactPin is a BinaryArtifact or GNOME extension source.
+	ArtifactPin PinKind = iota
+	// ImagePin is a Platform spec.bootc image and digest.
+	ImagePin
+)
+
 // Pin is one checksum-pinned upstream artifact: a mapping that carries a
-// version, a URL and a sha256. That is what a BinaryArtifact and a GNOME
-// extension source have in common, and it is the shape this tool looks for.
+// version, a URL and a sha256, or a Platform image and digest.
 type Pin struct {
 	File    string
+	Kind    PinKind
 	Version string
 	URL     string
 	SHA256  string
+	Image   string
+	Tag     string
+	Digest  string
 
-	version, source, digest scalar
+	version, source, digest, imageScalar scalar
 }
 
 // Result is what a check found for one pin.
@@ -54,19 +68,42 @@ type Result struct {
 	LatestVersion string
 	LatestURL     string
 	LatestSHA256  string
+	// DigestOK and DigestErr are the image pin equivalent of HashOK and HashErr.
+	DigestOK  bool
+	DigestErr error
+	// LatestDigest and friends describe the image digest a rule resolves.
+	LatestDigest       string
+	LatestDigestType   string
+	LatestVersionLabel string
+	ResolvedOn         string
 	// Note says why a newer release did not produce a candidate.
 	Note     string
 	FreshErr error
 }
 
-// VersionLine is where the version is written, for a report a person can open.
-func (p Pin) VersionLine() int { return p.version.line }
+// VersionLine is where the pin is written, for a report a person can open.
+func (p Pin) VersionLine() int {
+	if p.Kind == ImagePin {
+		return p.imageScalar.line
+	}
+	return p.version.line
+}
 
 // Newer reports whether the upstream has a release the pin does not name.
-func (r Result) Newer() bool { return r.LatestTag != "" }
+func (r Result) Newer() bool {
+	if r.Pin.Kind == ImagePin {
+		return r.LatestDigest != "" && r.LatestDigest != r.Pin.Digest
+	}
+	return r.LatestTag != ""
+}
 
-// Movable reports whether a candidate URL and hash were resolved.
-func (r Result) Movable() bool { return r.LatestURL != "" && r.LatestSHA256 != "" }
+// Movable reports whether a candidate pin was resolved.
+func (r Result) Movable() bool {
+	if r.Pin.Kind == ImagePin {
+		return r.LatestDigest != "" && r.LatestDigest != r.Pin.Digest
+	}
+	return r.LatestURL != "" && r.LatestSHA256 != ""
+}
 
 // Options controls what a check does.
 type Options struct {
@@ -79,6 +116,10 @@ type Options struct {
 	// Rules read a version out of a release tag. Without one, a newer release is
 	// reported but never turned into a candidate.
 	Rules []Rule
+	// Images say which digest a Platform image tag resolves to.
+	Images []ImageRule
+	// Now fixes the clock for tests; zero means the current time.
+	Now time.Time
 }
 
 // Check walks the roots, finds every pin and verifies it.
@@ -94,9 +135,16 @@ func Check(roots []string, opts Options) ([]Result, error) {
 	var out []Result
 	for _, p := range pins {
 		r := Result{Pin: p}
-		r.HashOK, r.HashErr = verify(client, p.URL, p.SHA256)
-		if opts.Fresh {
-			checkFresh(client, opts, &r)
+		if p.Kind == ImagePin {
+			r.DigestOK, r.DigestErr = verifyImage(client, p)
+			if opts.Fresh {
+				checkFreshImage(client, opts, &r)
+			}
+		} else {
+			r.HashOK, r.HashErr = verify(client, p.URL, p.SHA256)
+			if opts.Fresh {
+				checkFresh(client, opts, &r)
+			}
 		}
 		out = append(out, r)
 	}
@@ -182,7 +230,12 @@ func Apply(results []Result) (int, error) {
 		}
 		text := string(data)
 		lines := strings.Split(text, "\n")
+		var images []Result
 		for _, r := range byFile[f] {
+			if r.Pin.Kind == ImagePin {
+				images = append(images, r)
+				continue
+			}
 			var err error
 			lines, err = setScalar(lines, r.Pin.version, "version", r.LatestVersion)
 			if err != nil {
@@ -193,6 +246,15 @@ func Apply(results []Result) (int, error) {
 				return moved, fmt.Errorf("%s: %w", f, err)
 			}
 			lines, err = setScalar(lines, r.Pin.digest, "sha256", r.LatestSHA256)
+			if err != nil {
+				return moved, fmt.Errorf("%s: %w", f, err)
+			}
+			moved++
+		}
+		sortImageResults(images)
+		for _, r := range images {
+			var err error
+			lines, err = applyImage(lines, r)
 			if err != nil {
 				return moved, fmt.Errorf("%s: %w", f, err)
 			}
@@ -308,6 +370,9 @@ func findInFile(path string) ([]Pin, error) {
 				break
 			}
 			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if p, ok := findPlatformPin(&doc, path); ok {
+			out = append(out, p)
 		}
 		walk(&doc, nil, func(n, parent *yaml.Node) {
 			if p, ok := pinOf(n, parent, path); ok {
