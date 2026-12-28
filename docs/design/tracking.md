@@ -7,9 +7,9 @@ merges it.
 
 A `BinaryArtifact` and a GNOME extension source name an upstream file, a version
 and a sha256. A `Platform` names a bootc base image tag and a digest. Renovate
-keeps Dockerfile bases and Actions current but resolves neither the URL version
-nor a platform digest rule. `deskosctl track` answers two questions without
-deciding anything:
+keeps Dockerfile bases current but resolves neither the URL version nor a
+platform digest rule; Actions move by hand. `deskosctl track` answers two
+questions without deciding anything:
 
 - **Is the pin honest?** The URL is downloaded and hashed, or the image digest
   is checked in its registry; a mismatch or a missing digest is a failure, not a
@@ -65,10 +65,15 @@ through the Registry API v2 anonymous token flow, and `registry.redhat.io`
 through the public Red Hat catalog.
 
 The `images` list in `track.yaml` names the digest each image pins: `index` for
-the multi-arch index, or `linux/amd64` for the amd64 manifest. Without a rule
-the pin is reported and not moved. For RHEL the catalog returns the image
-record for `amd64` and its `manifest_schema2_digest`; the rule pins that digest,
-not the index.
+the multi-arch index, or `linux/amd64` for the amd64 manifest. A rule may name
+`variant: v2`; without a variant exactly one unvaried `linux/amd64` descriptor
+is required. Without a rule the pin is reported and not moved.
+
+For RHEL, the public catalog under `registry.access.redhat.com` is evidence for
+`registry.redhat.io`, not source truth. The lookup requires the exact published
+repository and tag, reads every page, and rejects conflicting digests. A changed
+digest is marked `needs-entitled-confirmation` until the DayTwo factory build
+confirms it against the entitled source.
 
 `--write` rewrites the `digest:` scalar and one generated line immediately
 above it:
@@ -78,8 +83,11 @@ above it:
 ```
 
 It adds `, version <label>` before the period when the registry exposes
-`org.opencontainers.image.version`. Everything else stays byte for byte,
-including manual prose above `image:`.
+`org.opencontainers.image.version`, and never treats a missing label as missing
+platform evidence. `--write` only accepts a block mapping with plain `image`
+and `digest` lines, rewrites the scalar span and the generated line, preserves
+spaces and line endings including CRLF, and reparses before saving. Duplicate
+or displaced generated lines fail without writing.
 
 ## Moving a pin
 
@@ -96,7 +104,8 @@ Everything else stays byte for byte.
 `track.yml` runs on Monday, or on dispatch: it builds the tool, runs
 `track --fresh --write --rules track.yaml resources`, regenerates the goldens, and
 opens one pull request with **a commit per resource** and the goldens in a commit
-of their own. Nothing is published and nothing is merged.
+of their own. A RHEL digest change adds `needs-entitled-confirmation` to that
+pull request. Nothing is published and nothing is merged.
 
 Two things a reviewer should know:
 

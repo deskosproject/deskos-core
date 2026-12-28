@@ -11,18 +11,17 @@ spec:
   bootc:
     # Index of the :stream10 tag, created 2026-11-13; x86_64 manifest measured
     # with `rpm -q kernel glibc bootc systemd`: kernel-6.12.0-284.el10,
-    # glibc-2.39-148.el10, bootc-1.17.1-1.el10, systemd-257-35.el10. The pin
-    # replaces 2026-11-06 for the kernel fixes; move it deliberately and
-    # regenerate the manifest when the group set moves.
+    # glibc-2.39-148.el10, bootc-1.17.1-1.el10, systemd-257-35.el10. Move the pin
+    # deliberately and regenerate the manifest when the group set moves.
     image: quay.io/centos-bootc/centos-bootc:stream10
     # stream10 index, resolved 2026-12-27, version 10.
     digest: sha256:0df2ed8fd881b36b34f559c59eb5c4a51992f69b1ce05203307ce29ed1a76f87
   distribution:
     redistributable: true
     requiresSubscription: false
-  # The set the groups below resolve to, on this base digest. A comps change that
-  # adds or drops a package fails the build with the difference, so it is reviewed
-  # rather than shipped (docs/adr/0028).
+  # The set the groups below resolve to, on sha256:0df2ed8f (created 2026-11-13).
+  # A comps change that adds or drops a package fails the build with the
+  # difference, so it is reviewed rather than shipped (docs/adr/0028).
   packageManifest: manifests/centos-stream-10.txt
   packageGroups:
     - name: workstation
@@ -39,7 +38,7 @@ spec:
     - name: virt-manager
       reason: only in the CentOS Stream CRB repository, which is disabled by default and not enabled by DeskOS; RHEL 10 moved it to its unsupported CodeReady Linux Builder repository
     - name: gnome-shell-extension-appindicator
-      reason: not packaged for EL10 — measured on this base (2026-10-20) absent from baseos, appstream, extras and CRB; EPEL 10 carries 61-1.el10_2, but its libappindicator-gtk3 dependency needs libdbusmenu from CRB, which this platform does not enable; asking for it fails here instead of mid-build, while the profile gets the pinned artifact (ADR 0021)
+      reason: not packaged for EL10 — measured on CentOS Stream 10 (2026-10-20) absent from baseos, appstream, extras and CRB; EPEL 10 carries 61-1.el10_2, but its libappindicator-gtk3 dependency needs libdbusmenu from CRB, which this platform does not enable; asking for it fails here instead of mid-build, while the profile gets the pinned artifact (ADR 0021)
   displayManager: gdm.service
   gnome:
     # /etc/dconf/profile/user from the dconf package reads user, local, site
@@ -128,7 +127,7 @@ spec:
     package: gtk-update-icon-cache
     command: gtk-update-icon-cache --force --quiet
   downloads:
-    # Measured 2026-10-18 on this base: it ships curl (8.12.1-6.el10) at /usr/bin/curl, so the build's
+    # Measured 2026-10-18 on CentOS Stream 10: it ships curl (8.12.1-6.el10) at /usr/bin/curl, so the build's
     # verified download works as it is. The package manager needs it, which is why a
     # base that installs anything has it.
     baseFetches: true

@@ -74,7 +74,7 @@
       "enabled": false
     },
     {
-      "description": "The RHEL 10 base image needs a Red Hat subscription to list its tags and refuses anonymous reads; this repository carries no subscription credential, so that digest is a deliberate, hand-made move. Disabled here so the dashboard does not show a permanent lookup failure.",
+      "description": "The RHEL 10 base image digest is resolved by deskosctl track from public Red Hat catalog evidence and marked needs-entitled-confirmation until the DayTwo factory build confirms it against the entitled source. Disabled for Renovate so it does not attempt an anonymous lookup.",
       "matchPackageNames": ["registry.redhat.io/**"],
       "enabled": false
     },
