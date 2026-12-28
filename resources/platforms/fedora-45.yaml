@@ -88,7 +88,7 @@ spec:
     loginScreen: true
     # GDM reads its own profile; the EL family and Fedora use the gdm database.
     loginScreenDatabase: gdm
-    # What Silverblue already enables, measured 2026-10-30 in
+    # What Silverblue already enables, measured 2026-10-20 in
     # /usr/share/glib-2.0/schemas/org.gnome.shell.gschema.override:
     # background-logo@fedorahosted.org (installed as
     # gnome-shell-extension-background-logo). The composition appends the DeskOS
