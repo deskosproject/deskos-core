@@ -12,6 +12,10 @@ on:
         description: Run prepare and print the PR body without pushing or opening a pull request
         type: boolean
         default: false
+      replay_platform:
+        description: Rebuild one platform manifest with its current pin in dry_run and fail if it differs
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -36,6 +40,16 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Check dispatch inputs
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          REPLAY_PLATFORM: ${{ inputs.replay_platform }}
+        run: |
+          if [ -n "$REPLAY_PLATFORM" ] && [ "${DRY_RUN:-false}" != "true" ]; then
+            echo "::error::replay_platform requires dry_run=true" >&2
+            exit 1
+          fi
+
       - name: Install podman
         run: |
           sudo apt-get update -qq
@@ -45,6 +59,7 @@ jobs:
         run: go build -o bin/deskosctl ./cmd/deskosctl
 
       - name: Move every pin a rule covers
+        if: ${{ !inputs.replay_platform }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -52,34 +67,59 @@ jobs:
           ./bin/deskosctl track --fresh --write --rules track.yaml resources | tee "$RUNNER_TEMP/track.out"
 
       - name: Regenerate manifests, update exception base digests and build the PR body
+        if: ${{ !inputs.replay_platform }}
         run: |
           mkdir -p "$RUNNER_TEMP/track-artifact"
           python3 tools/track-bump.py prepare --root . \
-            --deskosctl "$PWD/bin/deskosctl" --base-ref HEAD \
+            --deskosctl "$PWD/bin/deskosctl" \
             --track-output "$RUNNER_TEMP/track.out" \
             --body-out "$RUNNER_TEMP/track-artifact/body.md"
 
+      - name: Replay one platform manifest with its current pin
+        if: ${{ inputs.replay_platform != '' }}
+        env:
+          REPLAY_PLATFORM: ${{ inputs.replay_platform }}
+        run: |
+          python3 tools/track-bump.py replay --root . \
+            --deskosctl "$PWD/bin/deskosctl" --platform "$REPLAY_PLATFORM"
+
       - name: Regenerate the goldens the new pins change
+        if: ${{ !inputs.replay_platform }}
         run: go test ./internal/compiler -update
 
       - name: Build the patch and verify changed paths
+        if: ${{ !inputs.replay_platform }}
         id: changes
         run: |
           set -euo pipefail
-          git diff --binary HEAD > "$RUNNER_TEMP/track-artifact/track.patch"
-          while IFS= read -r f; do
-            case "$f" in
-              resources/platforms/*|internal/compiler/testdata/golden/*) ;;
-              tests/supply-chain/exceptions*.json) ;;
-              *) echo "::error::unexpected changed path $f"; exit 1 ;;
-            esac
-          done < <(git diff --name-only)
-          untracked="$(git ls-files --others --exclude-standard)"
-          if [ -n "$untracked" ]; then
-            echo "::error::untracked files are not supported: $untracked"
+          patch="$RUNNER_TEMP/track-artifact/track.patch"
+          body="$RUNNER_TEMP/track-artifact/body.md"
+          git diff --binary HEAD > "$patch"
+          if ! git diff --name-only > "$RUNNER_TEMP/track-artifact/changed.paths"; then
+            echo "::error::cannot list changed paths" >&2
             exit 1
           fi
-          if [ -s "$RUNNER_TEMP/track-artifact/track.patch" ]; then
+          while IFS= read -r f; do
+            case "$f" in
+              *..*|/*) echo "::error::unsafe changed path $f" >&2; exit 1 ;;
+            esac
+            if [[ ! "$f" =~ ^(resources/([^/]+/)*[^/]+\.yaml|resources/platforms/manifests/[^/]+\.txt|tests/supply-chain/exceptions[^/]*\.json|internal/compiler/testdata/golden/.+)$ ]]; then
+              echo "::error::unexpected changed path $f" >&2
+              exit 1
+            fi
+          done < "$RUNNER_TEMP/track-artifact/changed.paths"
+          git ls-files --others --exclude-standard -z > "$RUNNER_TEMP/track-artifact/untracked.list"
+          if [ -s "$RUNNER_TEMP/track-artifact/untracked.list" ]; then
+            echo "::error::untracked files are not supported" >&2
+            exit 1
+          fi
+          if [ -s "$patch" ]; then
+            for f in "$patch" "$body"; do
+              if [ ! -f "$f" ] || [ -L "$f" ] || [ ! -s "$f" ]; then
+                echo "::error::changed=true requires a regular nonempty file $f" >&2
+                exit 1
+              fi
+            done
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -87,13 +127,14 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !inputs.dry_run && steps.changes.outputs.changed == 'true' }}
         with:
           name: track-bump
           path: ${{ runner.temp }}/track-artifact
           if-no-files-found: error
 
       - name: Show the pull request body in a dry run
-        if: ${{ inputs.dry_run }}
+        if: ${{ inputs.dry_run && inputs.replay_platform == '' }}
         run: cat "$RUNNER_TEMP/track-artifact/body.md"
 
   publish:
@@ -102,22 +143,24 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    env:
-      GH_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: track-bump
           path: ${{ runner.temp }}/track-artifact
 
       - name: Authenticate git with GH_TOKEN
+        env:
+          GH_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
         run: gh auth setup-git
 
       - name: Apply the patch and update the bot branch and pull request
         env:
+          GH_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
           PR_TITLE: "chore(pins): track the checksum-pinned resources"
         run: |
           set -euo pipefail
@@ -127,120 +170,279 @@ jobs:
           title="$PR_TITLE"
           owner="${GITHUB_REPOSITORY%%/*}"
           repo_name="${GITHUB_REPOSITORY#*/}"
-          if [ ! -s "$patch" ]; then
+          if ! main_sha="$(git rev-parse HEAD)"; then
+            echo "::error::cannot read the base main sha" >&2
+            exit 1
+          fi
+          for f in "$patch" "$body"; do
+            if [ ! -f "$f" ] || [ -L "$f" ] || [ ! -s "$f" ]; then
+              echo "::error::missing or empty artifact file $f" >&2
+              exit 1
+            fi
+          done
+          validate_raw_diff() {
+            local file="$1" meta oldmode newmode status path count=0
+            while IFS= read -r -d '' meta; do
+              case "$meta" in
+                :*) ;;
+                *) echo "::error::malformed raw diff record" >&2; return 1 ;;
+              esac
+              read -r oldmode newmode _ _ status <<< "${meta#:}"
+              if ! IFS= read -r -d '' path; then
+                echo "::error::raw diff record has no path" >&2
+                return 1
+              fi
+              case "$status" in
+                M|A) ;;
+                *) echo "::error::unsupported git status $status for $path" >&2; return 1 ;;
+              esac
+              if [ "$newmode" != "100644" ]; then
+                echo "::error::non-regular mode $newmode for $path" >&2
+                return 1
+              fi
+              if [ "$status" = "M" ] && [ "$oldmode" != "100644" ]; then
+                echo "::error::non-regular old mode $oldmode for $path" >&2
+                return 1
+              fi
+              if [ "$status" = "A" ] && [ "$oldmode" != "000000" ]; then
+                echo "::error::unexpected old mode $oldmode for added $path" >&2
+                return 1
+              fi
+              case "$path" in
+                *..*|/*) echo "::error::unsafe path $path" >&2; return 1 ;;
+              esac
+              if [[ "$path" =~ ^resources/([^/]+/)*[^/]+\.yaml$ ]]; then
+                if [ "$status" != "M" ]; then
+                  echo "::error::resource yaml addition is not allowed: $path" >&2
+                  return 1
+                fi
+              elif [[ "$path" =~ ^resources/platforms/manifests/[^/]+\.txt$ ]]; then
+                :
+              elif [[ "$path" =~ ^tests/supply-chain/exceptions[^/]*\.json$ ]]; then
+                :
+              elif [[ "$path" =~ ^internal/compiler/testdata/golden/.+$ ]]; then
+                :
+              else
+                echo "::error::path outside track allowlist: $path" >&2
+                return 1
+              fi
+              count=$((count + 1))
+            done < "$file"
+            if [ "$count" -eq 0 ]; then
+              echo "::error::empty diff" >&2
+              return 1
+            fi
+          }
+          if ! git apply --numstat "$patch" > "$RUNNER_TEMP/track-artifact/numstat.txt"; then
+            echo "::error::cannot read patch paths" >&2
+            exit 1
+          fi
+          if [ ! -s "$RUNNER_TEMP/track-artifact/numstat.txt" ]; then
+            echo "::error::patch has no paths" >&2
+            exit 1
+          fi
+          while IFS=$'\t' read -r _ _ f; do
+            case "$f" in
+              *..*|/*) echo "::error::unsafe path $f" >&2; exit 1 ;;
+            esac
+            if [[ ! "$f" =~ ^(resources/([^/]+/)*[^/]+\.yaml|resources/platforms/manifests/[^/]+\.txt|tests/supply-chain/exceptions[^/]*\.json|internal/compiler/testdata/golden/.+)$ ]]; then
+              echo "::error::path outside track allowlist: $f" >&2
+              exit 1
+            fi
+          done < "$RUNNER_TEMP/track-artifact/numstat.txt"
+          if ! git apply --binary --index "$patch"; then
+            echo "::error::patch does not apply" >&2
+            exit 1
+          fi
+          git ls-files --others --exclude-standard -z > "$RUNNER_TEMP/track-artifact/untracked.list"
+          if [ -s "$RUNNER_TEMP/track-artifact/untracked.list" ]; then
+            echo "::error::untracked files are not supported" >&2
+            exit 1
+          fi
+          if git diff --cached --quiet; then
             echo "no changes"
             exit 0
           fi
-          mapfile -t paths < <(git apply --numstat "$patch" | awk -F '\t' '{print $3}')
-          for f in "${paths[@]}"; do
-            case "$f" in
-              resources/platforms/*|internal/compiler/testdata/golden/*) ;;
-              tests/supply-chain/exceptions*.json) ;;
-              *) echo "::error::path outside track allowlist: $f" >&2; exit 1 ;;
-            esac
-            case "$f" in
-              /*|*..*) echo "::error::unsafe path: $f" >&2; exit 1 ;;
-            esac
-          done
-          git apply --binary "$patch"
-          if git diff --quiet; then
-            echo "no changes after patch"
-            exit 0
-          fi
-          for f in $(git diff --name-only); do
-            case "$f" in
-              resources/platforms/*|internal/compiler/testdata/golden/*) ;;
-              tests/supply-chain/exceptions*.json) ;;
-              *) echo "::error::applied path outside track allowlist: $f" >&2; exit 1 ;;
-            esac
-          done
-          git config user.name "deskos-track"
-          git config user.email "track@deskos.org"
-          for f in $(git diff --name-only | sort); do
-            case "$f" in
-              resources/platforms/manifests/*.txt) msg="chore(pins): update $(basename "$f")" ;;
-              tests/supply-chain/exceptions*.json) msg="chore(pins): update $(basename "$f")" ;;
-              resources/platforms/*.yaml) msg="chore(pins): track $(basename "$f")" ;;
-              internal/compiler/testdata/golden/*) continue ;;
-              *) echo "::error::unexpected path $f" >&2; exit 1 ;;
-            esac
-            git -c core.hooksPath=/dev/null add -- "$f"
-            git -c core.hooksPath=/dev/null commit -m "$msg" -- "$f"
-          done
-          golden="$(git diff --name-only -- 'internal/compiler/testdata/golden/*' | sort)"
-          if [ -n "$golden" ]; then
-            for f in $golden; do
-              git -c core.hooksPath=/dev/null add -- "$f"
-            done
-            if git diff --cached --quiet; then
-              echo "no staged golden changes"
-            else
-              git -c core.hooksPath=/dev/null commit -m "test(compiler): regenerate goldens for the moved pins"
-            fi
-          fi
-          if ! git diff --quiet || ! git diff --cached --quiet; then
-            echo "::error::uncommitted changes remain after patch"
+          if ! git diff --cached --raw -z HEAD > "$RUNNER_TEMP/track-artifact/staged.raw"; then
+            echo "::error::cannot read staged diff" >&2
             exit 1
           fi
-          main_sha="$(git rev-parse HEAD)"
-          remote_line="$(git ls-remote origin "refs/heads/$branch")"
-          remote_sha="$(printf '%s' "$remote_line" | awk '{print $1}')"
-          prs="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --limit 100 \
+          validate_raw_diff "$RUNNER_TEMP/track-artifact/staged.raw"
+          if ! git diff --cached --name-only -z HEAD > "$RUNNER_TEMP/track-artifact/staged.names"; then
+            echo "::error::cannot list staged paths" >&2
+            exit 1
+          fi
+          mapfile -d '' -t changed_paths < "$RUNNER_TEMP/track-artifact/staged.names"
+          git reset -q HEAD
+          git config user.name "deskos-track"
+          git config user.email "track@deskos.org"
+          for f in "${changed_paths[@]}"; do
+            case "$f" in
+              internal/compiler/testdata/golden/*) continue ;;
+              resources/platforms/manifests/*.txt) msg="chore(pins): update $(basename "$f")" ;;
+              tests/supply-chain/exceptions*.json) msg="chore(pins): update $(basename "$f")" ;;
+              resources/*.yaml) msg="chore(pins): track $(basename "$f")" ;;
+              *) echo "::error::unexpected path $f" >&2; exit 1 ;;
+            esac
+            if ! git -c core.hooksPath=/dev/null add -- "$f"; then
+              echo "::error::cannot stage $f" >&2
+              exit 1
+            fi
+            if ! git -c core.hooksPath=/dev/null commit -m "$msg" -- "$f"; then
+              echo "::error::cannot commit $f" >&2
+              exit 1
+            fi
+          done
+          golden_paths=()
+          for f in "${changed_paths[@]}"; do
+            case "$f" in
+              internal/compiler/testdata/golden/*) golden_paths+=("$f") ;;
+            esac
+          done
+          if [ "${#golden_paths[@]}" -gt 0 ]; then
+            if ! git -c core.hooksPath=/dev/null add -- "${golden_paths[@]}"; then
+              echo "::error::cannot stage golden files" >&2
+              exit 1
+            fi
+            if ! git diff --cached --quiet; then
+              if ! git diff --cached --raw -z HEAD > "$RUNNER_TEMP/track-artifact/golden.raw"; then
+                echo "::error::cannot read staged golden diff" >&2
+                exit 1
+              fi
+              validate_raw_diff "$RUNNER_TEMP/track-artifact/golden.raw"
+              if ! git -c core.hooksPath=/dev/null commit -m "test(compiler): regenerate goldens for the moved pins"; then
+                echo "::error::cannot commit goldens" >&2
+                exit 1
+              fi
+            fi
+          fi
+          git ls-files --others --exclude-standard -z > "$RUNNER_TEMP/track-artifact/untracked-after.list"
+          if [ -s "$RUNNER_TEMP/track-artifact/untracked-after.list" ]; then
+            echo "::error::untracked files remain after commit" >&2
+            exit 1
+          fi
+          if ! git diff --quiet || ! git diff --cached --quiet; then
+            echo "::error::uncommitted changes remain after patch" >&2
+            exit 1
+          fi
+          if ! remote_line="$(git ls-remote origin "refs/heads/$branch")"; then
+            echo "::error::cannot read track/pins" >&2
+            exit 1
+          fi
+          if ! remote_sha="$(printf '%s' "$remote_line" | awk '{print $1}')"; then
+            echo "::error::cannot parse track/pins sha" >&2
+            exit 1
+          fi
+          if ! prs="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$branch" --base main --limit 100 \
             --json number,headRefName,baseRefName,headRepositoryOwner,headRepository,isCrossRepository |
             jq -c --arg owner "$owner" --arg repo "$repo_name" --arg branch "$branch" \
               '[.[] | select(.headRefName == $branch and .baseRefName == "main"
                 and .isCrossRepository == false
                 and .headRepositoryOwner.login == $owner
-                and .headRepository.name == $repo)]')"
-          pr_count="$(printf '%s' "$prs" | jq 'length')"
+                and .headRepository.name == $repo)]')"; then
+            echo "::error::cannot list track pull requests" >&2
+            exit 1
+          fi
+          if ! pr_count="$(printf '%s' "$prs" | jq 'length')"; then
+            echo "::error::cannot parse track pull requests" >&2
+            exit 1
+          fi
           if [ "$pr_count" -gt 1 ]; then
-            echo "::error::multiple open track pull requests found"
+            echo "::error::multiple open track pull requests found" >&2
             exit 1
           fi
           pr_number=""
           if [ "$pr_count" -eq 1 ]; then
-            pr_number="$(printf '%s' "$prs" | jq -r '.[0].number')"
+            if ! pr_number="$(printf '%s' "$prs" | jq -r '.[0].number')"; then
+              echo "::error::cannot read track pull request number" >&2
+              exit 1
+            fi
           fi
           remote_ref=""
           if [ -n "$remote_sha" ]; then
-            git fetch --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch"
-            fetched_sha="$(git rev-parse "refs/remotes/origin/$branch")"
+            if ! git fetch --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch"; then
+              echo "::error::cannot fetch track/pins" >&2
+              exit 1
+            fi
+            if ! fetched_sha="$(git rev-parse "refs/remotes/origin/$branch")"; then
+              echo "::error::cannot resolve fetched track/pins" >&2
+              exit 1
+            fi
             if [ "$fetched_sha" != "$remote_sha" ]; then
-              echo "::error::track/pins moved while it was being read"
+              echo "::error::track/pins moved while it was being read" >&2
               exit 1
             fi
             remote_ref="refs/remotes/origin/$branch"
-            if [ -n "$pr_number" ]; then
-              for commit in $(git rev-list "$main_sha..$remote_sha"); do
-                author_name="$(git show -s --format=%an "$commit")"
-                author_email="$(git show -s --format=%ae "$commit")"
-                committer_name="$(git show -s --format=%cn "$commit")"
-                committer_email="$(git show -s --format=%ce "$commit")"
-                if [ "$author_name" != "deskos-track" ] || [ "$author_email" != "track@deskos.org" ] ||
-                   [ "$committer_name" != "deskos-track" ] || [ "$committer_email" != "track@deskos.org" ]; then
-                  echo "::error::refusing to overwrite track/pins with non-bot commit $commit"
-                  exit 1
-                fi
-              done
-            else
+            if ! bot_login="$(gh api user --jq .login)"; then
+              echo "::error::cannot read the authenticated login" >&2
+              exit 1
+            fi
+            if [ -z "$bot_login" ]; then
+              echo "::error::empty authenticated login" >&2
+              exit 1
+            fi
+            if ! activity="$(gh api "repos/$owner/$repo_name/activity?ref=refs/heads/$branch&per_page=100" | jq -c 'max_by(.timestamp) // empty | {actor: .actor.login, after: .after}')"; then
+              echo "::error::cannot read track/pins activity" >&2
+              exit 1
+            fi
+            if [ -z "$activity" ]; then
+              echo "::error::track/pins has no recorded activity" >&2
+              exit 1
+            fi
+            if ! activity_actor="$(printf '%s' "$activity" | jq -r '.actor // empty')"; then
+              echo "::error::cannot read track/pins activity actor" >&2
+              exit 1
+            fi
+            if ! activity_after="$(printf '%s' "$activity" | jq -r '.after // empty')"; then
+              echo "::error::cannot read track/pins activity after" >&2
+              exit 1
+            fi
+            if [ "$activity_actor" != "$bot_login" ]; then
+              echo "::error::track/pins last activity actor is not the PAT login" >&2
+              exit 1
+            fi
+            if [ "$activity_after" != "$remote_sha" ]; then
+              echo "::error::track/pins last activity after does not match remote sha" >&2
+              exit 1
+            fi
+            if [ -z "$pr_number" ]; then
               if ! git merge-base --is-ancestor "$remote_sha" "$main_sha"; then
-                echo "::error::track/pins exists without an open pull request and is not in main"
+                echo "::error::track/pins exists without an open pull request and is not in main" >&2
                 exit 1
               fi
             fi
           elif [ -n "$pr_number" ]; then
-            echo "::error::open track pull request has no track/pins branch"
+            echo "::error::open track pull request has no track/pins branch" >&2
             exit 1
           fi
-          if [ -n "$pr_number" ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "${remote_ref}^{tree}")" ]; then
-            echo "proposed tree already matches track/pins"
-            gh pr edit "$pr_number" --body-file "$body"
-            exit 0
+          if [ -n "$pr_number" ]; then
+            if ! local_tree="$(git rev-parse 'HEAD^{tree}')"; then
+              echo "::error::cannot read the proposed tree" >&2
+              exit 1
+            fi
+            if ! remote_tree="$(git rev-parse "${remote_ref}^{tree}")"; then
+              echo "::error::cannot read the remote tree" >&2
+              exit 1
+            fi
+            if [ "$local_tree" = "$remote_tree" ]; then
+              echo "proposed tree already matches track/pins"
+              if ! gh pr edit "$pr_number" --body-file "$body"; then
+                echo "::error::cannot update pull request body" >&2
+                exit 1
+              fi
+              exit 0
+            fi
           fi
           if [ -n "$remote_sha" ]; then
-            git push --force-with-lease="$branch:$remote_sha" origin "HEAD:refs/heads/$branch"
+            if ! git push --force-with-lease="$branch:$remote_sha" origin "HEAD:refs/heads/$branch"; then
+              echo "::error::lease push rejected" >&2
+              exit 1
+            fi
           else
-            git push --force-with-lease="$branch:" origin "HEAD:refs/heads/$branch"
+            if ! git push --force-with-lease="$branch:" origin "HEAD:refs/heads/$branch"; then
+              echo "::error::empty lease push rejected" >&2
+              exit 1
+            fi
           fi
           if [ -n "$pr_number" ]; then
             gh pr edit "$pr_number" --body-file "$body"

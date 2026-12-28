@@ -112,9 +112,17 @@ and updates the fixed `track/pins` branch with a lease and one pull request. The
 body lists moved pins, manifest name diffs and `Prose to recheck`; a RHEL change
 adds `needs-entitled-confirmation`. Nothing is published and nothing is merged.
 
+A `dry_run` dispatch skips artifact upload, push and pull request work, and its
+`replay_platform` input rebuilds one manifest at the current pin and fails when
+it differs from the versioned file. The `publish` job alone carries
+`RENOVATE_TOKEN`; it authenticates git with `gh auth setup-git` and the token
+cannot write `.github/workflows`. Core merges with merge commits; if someone
+squash-merges or rebases a track pull request, delete `track/pins` before the
+next run so the branch is recreated.
+
 Two things a reviewer should know:
 
-- the `publish` job alone carries `RENOVATE_TOKEN`; it authenticates git with
-  `gh auth setup-git` and the token cannot write `.github/workflows`;
+- the publish job refuses to touch `track/pins` unless the latest activity on
+  that ref is from the token identity and matches the remote tip;
 - if a candidate asset is missing or has no hash or digest, the pin is reported
   and left alone rather than moved on an assumption.
