@@ -9,9 +9,10 @@ spec:
   architectures: [x86_64]
   packageManager: rpm
   bootc:
-    image: registry.redhat.io/rhel10/rhel-bootc:10.3
     # x86_64 manifest, created 2026-12-24. Kernel 6.12.0-264.29.1.el10_3
     # measured by the factory probe.
+    image: registry.redhat.io/rhel10/rhel-bootc:10.3
+    # 10.3 linux/amd64, resolved 2026-12-27, version 10.3.
     digest: sha256:3cb313b83c6a9dc4dd52b3d1e8b14f7c21c883be11b2aec2a516f4a7224ebcd9
   distribution:
     # rhel-bootc and images derived from it are covered by the RHEL EULA and

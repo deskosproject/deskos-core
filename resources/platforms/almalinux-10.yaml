@@ -15,12 +15,13 @@ spec:
   architectures: [x86_64]
   packageManager: rpm
   bootc:
-    image: quay.io/almalinuxorg/almalinux-bootc:10
     # Index of the :10 tag, 2026-12-24 (build 10.3.20261224.0). The group
     # install resolves to the names in the platform manifest; the base moves
     # for its own packages, and the publish pipeline rescans the result. What
     # remains accepted is recorded, with a reason, in
     # tests/supply-chain/exceptions-almalinux-10.json.
+    image: quay.io/almalinuxorg/almalinux-bootc:10
+    # 10 index, resolved 2026-12-27, version 10.3.20261224.0.
     digest: sha256:1006130a05d9cee08e07d25bebeacdd708d1f94281f09f7a1211436fe520cfcf
   # ADR 0028: the installed package set the group must resolve to. Measured on
   # this base digest: the group transaction resolves to the same 1315 names.

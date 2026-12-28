@@ -35,8 +35,9 @@ spec:
     # publishes moving tags and drops an old digest within days; the mirror is
     # the same bytes at a location the vendor does not rotate away. Refresh it
     # with a workflow dispatch, then bump this pin in a pull request.
-    image: quay.io/deskos/fedora-silverblue:45
     # Vendor build 45.20261227.0, created 2026-12-27.
+    image: quay.io/deskos/fedora-silverblue:45
+    # 45 index, resolved 2026-12-27, version 45.20261227.0.
     digest: sha256:97713afcd2fe077d90837f16736cd147dabf4e399b5a9dddbbfab1c054ffacb7
   distribution:
     # Fedora's archive is freely redistributable and needs no subscription.
