@@ -523,6 +523,13 @@ func TestValidateMovesOutPath(t *testing.T) {
 	if err := validateMovesOutPath(link, []string{platformPath}); err == nil || !strings.Contains(err.Error(), "regular file") {
 		t.Fatalf("symlink output error = %v", err)
 	}
+	hard := filepath.Join(dir, "hard.json")
+	if err := os.Link(platformPath, hard); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateMovesOutPath(hard, []string{platformPath}); err == nil || !strings.Contains(err.Error(), "collides") {
+		t.Fatalf("hard link output error = %v", err)
+	}
 }
 
 func TestTrackCLIMovesOutRejectsBadPathBeforeApply(t *testing.T) {
@@ -555,5 +562,85 @@ func TestTrackCLIMovesOutRejectsBadPathBeforeApply(t *testing.T) {
 	}
 	if data, err := os.ReadFile(rules); err != nil || string(data) != "images:\n  - match: quay.io/test/repo\n    digest: index\n" {
 		t.Fatalf("rules input changed: %v %s", err, data)
+	}
+}
+
+func TestTrackCLIListPinsJSONWithoutNetworkOrWrite(t *testing.T) {
+	dir, rules := cliPlatformFile(t, cliDigest("old"))
+	before, err := os.ReadFile(filepath.Join(dir, "platform.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "pins.json")
+	code, _, errOut := runCLI("track", "--list-pins-json", out, "--rules", rules, dir)
+	if code != exitOK {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var records []map[string]any
+	if err := json.Unmarshal(data, &records); err != nil {
+		t.Fatalf("pin list is not JSON: %v\n%s", err, data)
+	}
+	if len(records) != 1 || records[0]["kind"] != "platform" || records[0]["name"] != "demo" ||
+		records[0]["image"] != "quay.io/test/repo:10" || records[0]["digest"] != cliDigest("old") ||
+		records[0]["digest_type"] != "index" {
+		t.Fatalf("unexpected pin list: %s", data)
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "platform.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatalf("--list-pins-json changed the platform:\n%s", after)
+	}
+}
+
+func TestTrackCLIMovesOutRejectsPinlessYAMLBeforeApply(t *testing.T) {
+	configBody, configDigest, manifestBody, amdDigest, indexBody, indexDigest := cliQuayBodies()
+	mux := cliQuayMux()
+	serveCLIManifest(mux, "10", "application/vnd.oci.image.index.v1+json", indexBody)
+	serveCLIManifest(mux, indexDigest, "application/vnd.oci.image.index.v1+json", indexBody)
+	serveCLIManifest(mux, amdDigest, "application/vnd.oci.image.manifest.v1+json", manifestBody)
+	mux.HandleFunc("/v2/test/repo/blobs/"+configDigest, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(configBody))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	serveCLIRewrite(t, srv)
+
+	dir, rules := cliPlatformFile(t, indexDigest)
+	workstationPath := filepath.Join(dir, "workstation.yaml")
+	workstationBody := "kind: Workstation\nmetadata:\n  name: demo-workstation\n"
+	if err := os.WriteFile(workstationPath, []byte(workstationBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	platformPath := filepath.Join(dir, "platform.yaml")
+	platformBefore, err := os.ReadFile(platformPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut := runCLI("track", "--fresh", "--write", "--moves-out", workstationPath, "--rules", rules, dir)
+	if code == exitOK {
+		t.Fatal("track accepted moves-out naming a pinless YAML input")
+	}
+	if !strings.Contains(errOut, "collides with input file") {
+		t.Fatalf("stderr = %s", errOut)
+	}
+	platformAfter, err := os.ReadFile(platformPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(platformAfter) != string(platformBefore) {
+		t.Fatalf("platform changed on refusal:\n%s", platformAfter)
+	}
+	workstationAfter, err := os.ReadFile(workstationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(workstationAfter) != workstationBody {
+		t.Fatalf("pinless YAML changed on refusal:\n%s", workstationAfter)
 	}
 }

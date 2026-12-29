@@ -168,6 +168,11 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+      - name: Build deskosctl from main
+        run: go build -o "$RUNNER_TEMP/deskosctl-track" ./cmd/deskosctl
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: track-bump
@@ -182,6 +187,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
           STATUS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DESKOSCTL: ${{ runner.temp }}/deskosctl-track
           PR_TITLE: "chore(pins): track the checksum-pinned resources"
         run: |
           set -euo pipefail
@@ -219,7 +225,12 @@ jobs:
             echo "::error::untracked files are not supported" >&2
             exit 1
           fi
-          if ! python3 tools/track-bump.py validate --root . --moves "$moves" --patch "$patch"; then
+          deskosctl="${DESKOSCTL:-$RUNNER_TEMP/deskosctl-track}"
+          if [ ! -x "$deskosctl" ]; then
+            echo "::error::deskosctl validator binary is missing: $deskosctl" >&2
+            exit 1
+          fi
+          if ! python3 tools/track-bump.py validate --root . --moves "$moves" --patch "$patch" --deskosctl "$deskosctl"; then
             echo "::error::artifact content validation failed" >&2
             exit 1
           fi

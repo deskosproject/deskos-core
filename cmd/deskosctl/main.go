@@ -33,7 +33,7 @@ Usage:
   deskosctl plan [--no-core] ROOT... --workstation NAME [--format text|json]
   deskosctl render [--no-core] ROOT... --workstation NAME --backend containerfile --output DIR
   deskosctl sbom [--no-core] ROOT... --workstation NAME [--output FILE]
-  deskosctl track [--fresh] [--write] [--moves-out FILE] [--rules FILE] ROOT...
+  deskosctl track [--fresh] [--write] [--moves-out FILE] [--list-pins-json FILE] [--rules FILE] ROOT...
   deskosctl core export DIR
   deskosctl version
 
@@ -151,6 +151,7 @@ func cmdTrack(args []string, stdout io.Writer) error {
 	fresh := fs.Bool("fresh", false, "also resolve newer releases and platform image tags")
 	write := fs.Bool("write", false, "move the pins that resolve to a newer release or digest")
 	movesOut := fs.String("moves-out", "", "write the moved pins as deterministic JSON")
+	listPinsJSON := fs.String("list-pins-json", "", "write the decoded pins as deterministic JSON without network or writes")
 	rulesPath := fs.String("rules", "track.yaml", "curated release and platform image rules")
 	token := os.Getenv("GITHUB_TOKEN")
 	roots, err := parse(fs, args)
@@ -163,9 +164,12 @@ func cmdTrack(args []string, stdout io.Writer) error {
 	if *movesOut != "" && !*write {
 		return usageError{"--moves-out needs --write"}
 	}
+	if *listPinsJSON != "" && (*write || *fresh || *movesOut != "") {
+		return usageError{"--list-pins-json cannot be combined with --fresh, --write or --moves-out"}
+	}
 	var rules []track.Rule
 	var images []track.ImageRule
-	if *write || *fresh {
+	if *write || *fresh || *listPinsJSON != "" {
 		// Without the rules file the check still verifies hashes and platform digests.
 		if _, statErr := os.Stat(*rulesPath); statErr == nil {
 			cfg, loadErr := track.LoadConfig(*rulesPath)
@@ -177,13 +181,34 @@ func cmdTrack(args []string, stdout io.Writer) error {
 			return usageError{"--write needs " + *rulesPath}
 		}
 	}
-	if *movesOut != "" {
-		inputs := []string{*rulesPath}
-		for _, root := range roots {
-			if info, statErr := os.Stat(root); statErr == nil && !info.IsDir() {
-				inputs = append(inputs, root)
+	if *listPinsJSON != "" {
+		pins, err := track.Find(roots)
+		if err != nil {
+			return err
+		}
+		cwd, err := os.Getwd()
+		if err != nil {
+			return err
+		}
+		normalized := make([]track.Pin, len(pins))
+		for i, pin := range pins {
+			normalized[i] = pin
+			rel, relErr := filepath.Rel(cwd, pin.File)
+			if relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel) {
+				normalized[i].File = filepath.ToSlash(rel)
 			}
 		}
+		if err := track.WritePinList(*listPinsJSON, normalized, images); err != nil {
+			return fmt.Errorf("cannot write pin list %s: %w", *listPinsJSON, err)
+		}
+		return nil
+	}
+	if *movesOut != "" {
+		files, err := track.InputFiles(roots)
+		if err != nil {
+			return err
+		}
+		inputs := append([]string{*rulesPath}, files...)
 		if err := validateMovesOutPath(*movesOut, inputs); err != nil {
 			return err
 		}
@@ -253,12 +278,11 @@ func cmdTrack(args []string, stdout io.Writer) error {
 			}
 		}
 		if *movesOut != "" {
-			inputs := []string{*rulesPath}
-			for _, root := range roots {
-				if info, statErr := os.Stat(root); statErr == nil && !info.IsDir() {
-					inputs = append(inputs, root)
-				}
+			files, err := track.InputFiles(roots)
+			if err != nil {
+				return err
 			}
+			inputs := append([]string{*rulesPath}, files...)
 			for _, r := range results {
 				inputs = append(inputs, r.Pin.File)
 			}
