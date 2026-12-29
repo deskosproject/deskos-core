@@ -1,101 +1,525 @@
 name: track
 
 # Weekly: resolve the checksum-pinned resources against upstream, move the ones
-# the curated list covers, and open one pull request with a commit per resource.
+# the curated list covers, and open or update one pull request with all changes.
 # A person reviews and merges; nothing is published from here.
-#
-# The pins live in resources, where Renovate cannot see them: a BinaryArtifact
-# and a GNOME extension source carry a URL, a version and a sha256, and moving
-# one is a decision, not a dependency bump.
 on:
   schedule:
-    - cron: '17 5 * * 1'
+    - cron: '17 5 * * 2'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Run prepare and print the PR body without pushing or opening a pull request
+        type: boolean
+        default: false
+      replay_platform:
+        description: Rebuild one platform manifest with its current pin in dry_run and fail if it differs
+        type: string
+        default: ""
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: track
   cancel-in-progress: false
 
 jobs:
-  track:
+  prepare:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.changes.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: go.mod
+
+      - name: Check dispatch inputs
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          REPLAY_PLATFORM: ${{ inputs.replay_platform }}
+        run: |
+          if [ -n "$REPLAY_PLATFORM" ] && [ "${DRY_RUN:-false}" != "true" ]; then
+            echo "::error::replay_platform requires dry_run=true" >&2
+            exit 1
+          fi
+
+      - name: Install podman
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends podman >/dev/null
 
       - name: Build the tool
         run: go build -o bin/deskosctl ./cmd/deskosctl
 
       - name: Move every pin a rule covers
+        if: ${{ !inputs.replay_platform }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -o pipefail
-          ./bin/deskosctl track --fresh --write --rules track.yaml resources | tee "$RUNNER_TEMP/track.out"
+          mkdir -p "$RUNNER_TEMP/track-artifact"
+          ./bin/deskosctl track --fresh --write \
+            --moves-out "$RUNNER_TEMP/track-artifact/moves.json" \
+            --rules track.yaml resources | tee "$RUNNER_TEMP/track.out"
+
+      - name: Regenerate manifests, update exception base digests and build the PR body
+        if: ${{ !inputs.replay_platform }}
+        run: |
+          python3 tools/track-bump.py prepare --root . \
+            --deskosctl "$PWD/bin/deskosctl" \
+            --moves "$RUNNER_TEMP/track-artifact/moves.json" \
+            --body-out "$RUNNER_TEMP/track-artifact/body.md"
+
+      - name: Replay one platform manifest with its current pin
+        if: ${{ inputs.replay_platform != '' }}
+        env:
+          REPLAY_PLATFORM: ${{ inputs.replay_platform }}
+        run: |
+          python3 tools/track-bump.py replay --root . \
+            --deskosctl "$PWD/bin/deskosctl" --platform "$REPLAY_PLATFORM"
 
       - name: Regenerate the goldens the new pins change
-        # A moved pin changes the rendered plan, so the goldens move with it. This
-        # is its own commit in the bundle: a reviewer reads it as a consequence.
+        if: ${{ !inputs.replay_platform }}
         run: go test ./internal/compiler -update
 
-      - name: Open one pull request with a commit per resource
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build the patch and verify changed paths
+        if: ${{ !inputs.replay_platform }}
+        id: changes
         run: |
           set -euo pipefail
-          if git diff --quiet; then
+          patch="$RUNNER_TEMP/track-artifact/track.patch"
+          body="$RUNNER_TEMP/track-artifact/body.md"
+          git diff --binary HEAD > "$patch"
+          if ! git diff --name-only > "$RUNNER_TEMP/track-artifact/changed.paths"; then
+            echo "::error::cannot list changed paths" >&2
+            exit 1
+          fi
+          while IFS= read -r f; do
+            case "$f" in
+              *..*|/*) echo "::error::unsafe changed path $f" >&2; exit 1 ;;
+            esac
+            if [[ ! "$f" =~ ^(resources/([^/]+/)*[^/]+\.yaml|resources/platforms/manifests/[^/]+\.txt|tests/supply-chain/exceptions[^/]*\.json|internal/compiler/testdata/golden/.+)$ ]]; then
+              echo "::error::unexpected changed path $f" >&2
+              exit 1
+            fi
+          done < "$RUNNER_TEMP/track-artifact/changed.paths"
+          git ls-files --others --exclude-standard -z > "$RUNNER_TEMP/track-artifact/untracked.list"
+          if [ -s "$RUNNER_TEMP/track-artifact/untracked.list" ]; then
+            echo "::error::untracked files are not supported" >&2
+            exit 1
+          fi
+          if [ -s "$patch" ]; then
+            for f in "$patch" "$body"; do
+              if [ ! -f "$f" ] || [ -L "$f" ] || [ ! -s "$f" ]; then
+                echo "::error::changed=true requires a regular nonempty file $f" >&2
+                exit 1
+              fi
+            done
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "no pin moved"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !inputs.dry_run && steps.changes.outputs.changed == 'true' && (github.event_name != 'schedule' || vars.TRACK_PUBLISH == 'true') }}
+        with:
+          name: track-bump
+          path: ${{ runner.temp }}/track-artifact
+          if-no-files-found: error
+
+      - name: Show the pull request body in a dry run
+        if: ${{ inputs.dry_run && inputs.replay_platform == '' }}
+        run: cat "$RUNNER_TEMP/track-artifact/body.md"
+
+  publish:
+    needs: prepare
+    if: github.ref == 'refs/heads/main' && !inputs.dry_run && needs.prepare.outputs.changed == 'true' && (github.event_name != 'schedule' || vars.TRACK_PUBLISH == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: track-bump
+          path: ${{ runner.temp }}/track-artifact
+
+      - name: Authenticate git with GH_TOKEN
+        env:
+          GH_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
+        run: gh auth setup-git
+
+      - name: Apply the patch and update the bot branch and pull request
+        env:
+          GH_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
+          STATUS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_TITLE: "chore(pins): track the checksum-pinned resources"
+        run: |
+          set -euo pipefail
+          patch="$RUNNER_TEMP/track-artifact/track.patch"
+          body="$RUNNER_TEMP/track-artifact/body.md"
+          moves="$RUNNER_TEMP/track-artifact/moves.json"
+          branch="track/pins"
+          title="$PR_TITLE"
+          owner="${GITHUB_REPOSITORY%%/*}"
+          repo_name="${GITHUB_REPOSITORY#*/}"
+          if [ -z "${GITHUB_RUN_ID:-}" ]; then
+            echo "::error::GITHUB_RUN_ID is missing" >&2
+            exit 1
+          fi
+          run_url="${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if ! main_sha="$(git rev-parse HEAD)"; then
+            echo "::error::cannot read the base main sha" >&2
+            exit 1
+          fi
+          for f in "$patch" "$body" "$moves"; do
+            if [ ! -f "$f" ] || [ -L "$f" ] || [ ! -s "$f" ]; then
+              echo "::error::missing or empty artifact file $f" >&2
+              exit 1
+            fi
+          done
+          if ! git ls-files --others --exclude-standard -z > "$RUNNER_TEMP/track-artifact/untracked-before.list"; then
+            echo "::error::cannot list untracked files" >&2
+            exit 1
+          fi
+          if [ -s "$RUNNER_TEMP/track-artifact/untracked-before.list" ]; then
+            echo "::error::untracked files are not supported" >&2
+            exit 1
+          fi
+          if ! python3 tools/track-bump.py validate --root . --moves "$moves" --patch "$patch"; then
+            echo "::error::artifact content validation failed" >&2
+            exit 1
+          fi
+          validate_raw_diff() {
+            local file="$1" meta oldmode newmode status path count=0
+            while IFS= read -r -d '' meta; do
+              case "$meta" in
+                :*) ;;
+                *) echo "::error::malformed raw diff record" >&2; return 1 ;;
+              esac
+              read -r oldmode newmode _ _ status <<< "${meta#:}"
+              if ! IFS= read -r -d '' path; then
+                echo "::error::raw diff record has no path" >&2
+                return 1
+              fi
+              case "$status" in
+                M) ;;
+                *) echo "::error::unsupported git status $status for $path" >&2; return 1 ;;
+              esac
+              if [ "$newmode" != "100644" ]; then
+                echo "::error::non-regular mode $newmode for $path" >&2
+                return 1
+              fi
+              if [ "$oldmode" != "100644" ]; then
+                echo "::error::non-regular old mode $oldmode for $path" >&2
+                return 1
+              fi
+              case "$path" in
+                *..*|/*) echo "::error::unsafe path $path" >&2; return 1 ;;
+              esac
+              if [[ "$path" =~ ^resources/([^/]+/)*[^/]+\.yaml$ ]]; then
+                if [ "$status" != "M" ]; then
+                  echo "::error::resource yaml addition is not allowed: $path" >&2
+                  return 1
+                fi
+              elif [[ "$path" =~ ^resources/platforms/manifests/[^/]+\.txt$ ]]; then
+                :
+              elif [[ "$path" =~ ^tests/supply-chain/exceptions[^/]*\.json$ ]]; then
+                :
+              elif [[ "$path" =~ ^internal/compiler/testdata/golden/.+$ ]]; then
+                :
+              else
+                echo "::error::path outside track allowlist: $path" >&2
+                return 1
+              fi
+              count=$((count + 1))
+            done < "$file"
+            if [ "$count" -eq 0 ]; then
+              echo "::error::empty diff" >&2
+              return 1
+            fi
+          }
+          if ! git apply --numstat "$patch" > "$RUNNER_TEMP/track-artifact/numstat.txt"; then
+            echo "::error::cannot read patch paths" >&2
+            exit 1
+          fi
+          if [ ! -s "$RUNNER_TEMP/track-artifact/numstat.txt" ]; then
+            echo "::error::patch has no paths" >&2
+            exit 1
+          fi
+          while IFS=$'\t' read -r _ _ f; do
+            case "$f" in
+              *..*|/*) echo "::error::unsafe path $f" >&2; exit 1 ;;
+            esac
+            if [[ ! "$f" =~ ^(resources/([^/]+/)*[^/]+\.yaml|resources/platforms/manifests/[^/]+\.txt|tests/supply-chain/exceptions[^/]*\.json|internal/compiler/testdata/golden/.+)$ ]]; then
+              echo "::error::path outside track allowlist: $f" >&2
+              exit 1
+            fi
+          done < "$RUNNER_TEMP/track-artifact/numstat.txt"
+          if ! git apply --binary --index "$patch"; then
+            echo "::error::patch does not apply" >&2
+            exit 1
+          fi
+          git ls-files --others --exclude-standard -z > "$RUNNER_TEMP/track-artifact/untracked.list"
+          if [ -s "$RUNNER_TEMP/track-artifact/untracked.list" ]; then
+            echo "::error::untracked files are not supported" >&2
+            exit 1
+          fi
+          if git diff --cached --quiet; then
+            echo "no changes"
             exit 0
           fi
-          branch="track/pins-$(date -u +%Y%m%d)"
+          if ! git diff --cached --raw -z HEAD > "$RUNNER_TEMP/track-artifact/staged.raw"; then
+            echo "::error::cannot read staged diff" >&2
+            exit 1
+          fi
+          validate_raw_diff "$RUNNER_TEMP/track-artifact/staged.raw"
+          if ! git diff --cached --name-only -z HEAD > "$RUNNER_TEMP/track-artifact/staged.names"; then
+            echo "::error::cannot list staged paths" >&2
+            exit 1
+          fi
+          mapfile -d '' -t changed_paths < "$RUNNER_TEMP/track-artifact/staged.names"
+          git reset -q HEAD
           git config user.name "deskos-track"
           git config user.email "track@deskos.org"
-          git checkout -b "$branch"
-          # One commit per file, so a reviewer can read or drop each resource on
-          # its own; the goldens follow in a commit of their own.
-          for f in $(git diff --name-only -- 'resources/*.yaml' 'resources/**/*.yaml'); do
-            git add "$f"
-            git commit -m "chore(pins): track $(basename "$f")"
+          for f in "${changed_paths[@]}"; do
+            case "$f" in
+              internal/compiler/testdata/golden/*) continue ;;
+              resources/platforms/manifests/*.txt) msg="chore(pins): update $(basename "$f")" ;;
+              tests/supply-chain/exceptions*.json) msg="chore(pins): update $(basename "$f")" ;;
+              resources/*.yaml) msg="chore(pins): track $(basename "$f")" ;;
+              *) echo "::error::unexpected path $f" >&2; exit 1 ;;
+            esac
+            if ! git -c core.hooksPath=/dev/null add -- "$f"; then
+              echo "::error::cannot stage $f" >&2
+              exit 1
+            fi
+            if ! git -c core.hooksPath=/dev/null commit -m "$msg" -- "$f"; then
+              echo "::error::cannot commit $f" >&2
+              exit 1
+            fi
           done
-          git add -A
-          git commit -m "test(compiler): regenerate goldens for the moved pins" || true
-          git push -u origin "$branch"
-          confirmation=""
-          if grep -q 'needs-entitled-confirmation' "$RUNNER_TEMP/track.out"; then
-            confirmation="$(grep 'needs-entitled-confirmation' "$RUNNER_TEMP/track.out")"
+          golden_paths=()
+          for f in "${changed_paths[@]}"; do
+            case "$f" in
+              internal/compiler/testdata/golden/*) golden_paths+=("$f") ;;
+            esac
+          done
+          if [ "${#golden_paths[@]}" -gt 0 ]; then
+            if ! git -c core.hooksPath=/dev/null add -- "${golden_paths[@]}"; then
+              echo "::error::cannot stage golden files" >&2
+              exit 1
+            fi
+            if ! git diff --cached --quiet; then
+              if ! git diff --cached --raw -z HEAD > "$RUNNER_TEMP/track-artifact/golden.raw"; then
+                echo "::error::cannot read staged golden diff" >&2
+                exit 1
+              fi
+              validate_raw_diff "$RUNNER_TEMP/track-artifact/golden.raw"
+              if ! git -c core.hooksPath=/dev/null commit -m "test(compiler): regenerate goldens for the moved pins"; then
+                echo "::error::cannot commit goldens" >&2
+                exit 1
+              fi
+            fi
           fi
-          body="$(cat <<'EOF'
-          Resolved every checksum-pinned resource against upstream and moved the
-          ones `track.yaml` covers. One commit per resource, then the goldens.
-
-          What a reviewer checks:
-
-          - every moved pin names a newer release than the one it replaced;
-          - the sha256 is the bytes of the new asset, not a copy of the old one;
-          - the scheme changes nothing else: no kind, field or Plan shape.
-
-          Opened by `track.yml`. It never publishes and never merges.
-          EOF
-          )"
-          if [ -n "$confirmation" ]; then
-            body="$body
-
-          ## Entitled confirmation
-
-          The RHEL base digest moved and is marked needs-entitled-confirmation:
-
-          \`\`\`
-          $confirmation
-          \`\`\`
-
-          A downstream organization's entitled build must confirm it before merge."
+          git ls-files --others --exclude-standard -z > "$RUNNER_TEMP/track-artifact/untracked-after.list"
+          if [ -s "$RUNNER_TEMP/track-artifact/untracked-after.list" ]; then
+            echo "::error::untracked files remain after commit" >&2
+            exit 1
           fi
-          gh pr create --base main --head "$branch" \
-            --title "chore(pins): track the checksum-pinned resources" \
-            --body "$body"
+          if ! git diff --quiet || ! git diff --cached --quiet; then
+            echo "::error::uncommitted changes remain after patch" >&2
+            exit 1
+          fi
+          if ! remote_line="$(git ls-remote origin "refs/heads/$branch")"; then
+            echo "::error::cannot read track/pins" >&2
+            exit 1
+          fi
+          if ! remote_sha="$(printf '%s' "$remote_line" | awk '{print $1}')"; then
+            echo "::error::cannot parse track/pins sha" >&2
+            exit 1
+          fi
+          if ! prs="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$branch" --base main --limit 100 \
+            --json number,headRefName,baseRefName,headRepositoryOwner,headRepository,isCrossRepository |
+            jq -c --arg owner "$owner" --arg repo "$repo_name" --arg branch "$branch" \
+              '[.[] | select(.headRefName == $branch and .baseRefName == "main"
+                and .isCrossRepository == false
+                and .headRepositoryOwner.login == $owner
+                and .headRepository.name == $repo)]')"; then
+            echo "::error::cannot list track pull requests" >&2
+            exit 1
+          fi
+          if ! pr_count="$(printf '%s' "$prs" | jq 'length')"; then
+            echo "::error::cannot parse track pull requests" >&2
+            exit 1
+          fi
+          if [ "$pr_count" -gt 1 ]; then
+            echo "::error::multiple open track pull requests found" >&2
+            exit 1
+          fi
+          pr_number=""
+          if [ "$pr_count" -eq 1 ]; then
+            if ! pr_number="$(printf '%s' "$prs" | jq -r '.[0].number')"; then
+              echo "::error::cannot read track pull request number" >&2
+              exit 1
+            fi
+          fi
+          remote_ref=""
+          verify_published_tip() {
+            local status_json status_record creator state target_url prefix run_id run_json run_record
+            if ! status_json="$(gh api "repos/$owner/$repo_name/commits/$remote_sha/statuses?per_page=100")"; then
+              echo "::error::cannot read track/pins statuses" >&2
+              return 1
+            fi
+            if ! status_record="$(printf '%s' "$status_json" | jq -c '[.[] | select(.context == "deskos-track/published")][0] // empty | {creator: .creator.login, state: .state, target_url: .target_url}')"; then
+              echo "::error::cannot parse track/pins statuses" >&2
+              return 1
+            fi
+            if [ -z "$status_record" ]; then
+              echo "::error::track/pins tip has no deskos-track/published status" >&2
+              return 1
+            fi
+            if ! creator="$(printf '%s' "$status_record" | jq -r '.creator // empty')"; then
+              echo "::error::cannot read published status creator" >&2
+              return 1
+            fi
+            if [ "$creator" != "github-actions[bot]" ]; then
+              echo "::error::published status creator is not github-actions[bot]" >&2
+              return 1
+            fi
+            if ! state="$(printf '%s' "$status_record" | jq -r '.state // empty')"; then
+              echo "::error::cannot read published status state" >&2
+              return 1
+            fi
+            if [ "$state" != "success" ]; then
+              echo "::error::published status state is not success" >&2
+              return 1
+            fi
+            if ! target_url="$(printf '%s' "$status_record" | jq -r '.target_url // empty')"; then
+              echo "::error::cannot read published status target_url" >&2
+              return 1
+            fi
+            prefix="${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY/actions/runs/"
+            case "$target_url" in
+              "$prefix"*) run_id="${target_url#"$prefix"}" ;;
+              *) echo "::error::published status target_url is not this repository run" >&2; return 1 ;;
+            esac
+            if [[ ! "$run_id" =~ ^[0-9]+$ ]]; then
+              echo "::error::published status target_url has no run id" >&2
+              return 1
+            fi
+            if ! run_json="$(gh api "repos/$owner/$repo_name/actions/runs/$run_id")"; then
+              echo "::error::cannot read the publishing workflow run" >&2
+              return 1
+            fi
+            if ! run_record="$(printf '%s' "$run_json" | jq -c '{path: .path, head_branch: .head_branch, event: .event}')"; then
+              echo "::error::cannot parse the publishing workflow run" >&2
+              return 1
+            fi
+            if [ "$(printf '%s' "$run_record" | jq -r '.path // empty')" != ".github/workflows/track.yml" ]; then
+              echo "::error::published status run is not track.yml" >&2
+              return 1
+            fi
+            if [ "$(printf '%s' "$run_record" | jq -r '.head_branch // empty')" != "main" ]; then
+              echo "::error::published status run is not from main" >&2
+              return 1
+            fi
+            case "$(printf '%s' "$run_record" | jq -r '.event // empty')" in
+              schedule|workflow_dispatch) ;;
+              *) echo "::error::published status run event is not schedule or workflow_dispatch" >&2; return 1 ;;
+            esac
+          }
+          if [ -n "$remote_sha" ]; then
+            if ! git fetch --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch"; then
+              echo "::error::cannot fetch track/pins" >&2
+              exit 1
+            fi
+            if ! fetched_sha="$(git rev-parse "refs/remotes/origin/$branch")"; then
+              echo "::error::cannot resolve fetched track/pins" >&2
+              exit 1
+            fi
+            if [ "$fetched_sha" != "$remote_sha" ]; then
+              echo "::error::track/pins moved while it was being read" >&2
+              exit 1
+            fi
+            remote_ref="refs/remotes/origin/$branch"
+            if [ -n "$pr_number" ]; then
+              if ! verify_published_tip; then
+                exit 1
+              fi
+            elif ! git merge-base --is-ancestor "$remote_sha" "$main_sha"; then
+              echo "::error::track/pins exists without an open pull request and is not in main" >&2
+              exit 1
+            fi
+          elif [ -n "$pr_number" ]; then
+            echo "::error::open track pull request has no track/pins branch" >&2
+            exit 1
+          fi
+          if [ -n "$pr_number" ]; then
+            if ! local_tree="$(git rev-parse 'HEAD^{tree}')"; then
+              echo "::error::cannot read the proposed tree" >&2
+              exit 1
+            fi
+            if ! remote_tree="$(git rev-parse "${remote_ref}^{tree}")"; then
+              echo "::error::cannot read the remote tree" >&2
+              exit 1
+            fi
+            if [ "$local_tree" = "$remote_tree" ]; then
+              echo "proposed tree already matches track/pins"
+              if ! gh pr edit "$pr_number" --body-file "$body"; then
+                echo "::error::cannot update pull request body" >&2
+                exit 1
+              fi
+              exit 0
+            fi
+          fi
+          if ! pushed_sha="$(git rev-parse HEAD)"; then
+            echo "::error::cannot read the pushed sha" >&2
+            exit 1
+          fi
+          if [ -n "$remote_sha" ]; then
+            if ! git push --force-with-lease="$branch:$remote_sha" origin "HEAD:refs/heads/$branch"; then
+              echo "::error::lease push rejected" >&2
+              exit 1
+            fi
+          else
+            if ! git push --force-with-lease="$branch:" origin "HEAD:refs/heads/$branch"; then
+              echo "::error::empty lease push rejected" >&2
+              exit 1
+            fi
+          fi
+          if [ -z "${STATUS_TOKEN:-}" ]; then
+            echo "::error::STATUS_TOKEN is missing" >&2
+            exit 1
+          fi
+          if ! GH_TOKEN="$STATUS_TOKEN" gh api --method POST "repos/$owner/$repo_name/statuses/$pushed_sha" \
+            -f state=success \
+            -f context=deskos-track/published \
+            -f description="Track bump published by track.yml" \
+            -f target_url="$run_url" >/dev/null; then
+            echo "::error::cannot record the published status on track/pins" >&2
+            exit 1
+          fi
+          if [ -n "$pr_number" ]; then
+            if ! gh pr edit "$pr_number" --body-file "$body"; then
+              echo "::error::cannot update track pull request" >&2
+              exit 1
+            fi
+          else
+            if ! gh pr create --base main --head "$branch" --title "$title" --body-file "$body"; then
+              echo "::error::cannot open track pull request" >&2
+              exit 1
+            fi
+          fi

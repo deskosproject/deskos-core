@@ -19,7 +19,7 @@ questions without deciding anything:
   that is not a GitHub release has no answer, which is not an error.
 
 ```
-deskosctl track [--fresh] [--write] [--rules FILE] ROOT...
+deskosctl track [--fresh] [--write] [--moves-out FILE] [--rules FILE] ROOT...
 ```
 
 It prints one line per pin and exits non-zero when a hash or digest does not
@@ -101,16 +101,38 @@ Everything else stays byte for byte.
 
 ## The weekly workflow
 
-`track.yml` runs on Monday, or on dispatch: it builds the tool, runs
-`track --fresh --write --rules track.yaml resources`, regenerates the goldens, and
-opens one pull request with **a commit per resource** and the goldens in a commit
-of their own. A RHEL digest change adds `needs-entitled-confirmation` to that
-pull request. Nothing is published and nothing is merged.
+`track.yml` runs weekly, or on dispatch. Its `prepare` job uses a read-only
+checkout: it builds the tool, runs `track --fresh --write --rules track.yaml
+resources`, regenerates moved package manifests by building a truncated rendered
+Containerfile in podman, updates only `base.digest` in each exception record,
+regenerates the goldens and uploads a patch and PR body. Its `publish` job runs
+only on `main` when there are changes and without `dry_run`: it applies the
+patch, rejects paths outside the track allowlist, commits only the bot identity
+and updates the fixed `track/pins` branch with a lease and one pull request. The
+body lists moved pins, manifest name diffs and `Prose to recheck`; a RHEL change
+adds `needs-entitled-confirmation`. Nothing is published and nothing is merged.
 
-Two things a reviewer should know:
+`track --write --moves-out FILE` also writes the moved pins as sorted JSON; the
+helper reads that file, crosses it with the scalar diff and fails on missing,
+extra or inconsistent moves. `prepare` uploads `moves.json` with the patch and
+body, and `publish` runs the validator from the clean main checkout before it
+applies anything. The validator allows only the moved scalar lines and the
+generated comment in resource YAML, keeps manifests and exception records to
+moved public platforms, changes only `base.digest` in an exception record, and
+allows only modified goldens.
 
-- a bundle opened with `GITHUB_TOKEN` does not trigger other workflows, so its
-  checks run only when a person re-runs or pushes to it. Do not merge it without
-  a green `make check` or a re-run `validate`;
-- if a candidate asset is missing or has no hash or digest, the pin is reported
-  and left alone rather than moved on an assumption.
+A `dry_run` dispatch skips artifact upload, push and pull request work, and its
+`replay_platform` input rebuilds one manifest at the current pin and fails when
+it differs from the versioned file. A scheduled run writes the artifact and
+publishes only when the repository variable `TRACK_PUBLISH` is `true`; manual
+dispatch is unchanged. The `publish` job carries `RENOVATE_TOKEN` only in its
+authenticated steps and the token cannot write `.github/workflows`. After each
+push it records a `deskos-track/published` commit status with the Actions token;
+before pushing or editing a pull request for an existing branch it requires
+that status on the remote tip, created by `github-actions[bot]` from a
+`track.yml` run on `main` triggered by schedule or dispatch. Core merges with
+merge commits; if someone squash-merges or rebases a track pull request, delete
+`track/pins` before the next run so the branch is recreated.
+
+If a candidate asset is missing or has no hash or digest, the pin is reported
+and left alone rather than moved on an assumption.

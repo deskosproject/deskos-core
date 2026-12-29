@@ -48,6 +48,7 @@ const (
 type Pin struct {
 	File    string
 	Kind    PinKind
+	Name    string
 	Version string
 	URL     string
 	SHA256  string
@@ -209,8 +210,31 @@ func hashOf(client *http.Client, raw string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// Move is one pin that Apply wrote, in a stable machine-readable shape.
+type Move struct {
+	Kind                      string `json:"kind"`
+	File                      string `json:"file"`
+	Name                      string `json:"name"`
+	Image                     string `json:"image,omitempty"`
+	URL                       string `json:"url,omitempty"`
+	OldValue                  string `json:"old_value"`
+	NewValue                  string `json:"new_value"`
+	OldURL                    string `json:"old_url,omitempty"`
+	NewURL                    string `json:"new_url,omitempty"`
+	OldSHA256                 string `json:"old_sha256,omitempty"`
+	NewSHA256                 string `json:"new_sha256,omitempty"`
+	DigestType                string `json:"digest_type,omitempty"`
+	NeedsEntitledConfirmation bool   `json:"needs_entitled_confirmation"`
+}
+
 // Apply writes the resolved candidates back, preserving everything around them.
 func Apply(results []Result) (int, error) {
+	moved, _, err := ApplyWithMoves(results)
+	return moved, err
+}
+
+// ApplyWithMoves writes the resolved candidates and reports each pin it moved.
+func ApplyWithMoves(results []Result) (int, []Move, error) {
 	byFile := map[string][]Result{}
 	for _, r := range results {
 		if r.Movable() {
@@ -228,11 +252,12 @@ func Apply(results []Result) (int, error) {
 		data []byte
 	}
 	var writes []pending
+	var moves []Move
 	moved := 0
 	for _, f := range files {
 		data, err := os.ReadFile(f)
 		if err != nil {
-			return moved, err
+			return moved, nil, err
 		}
 		lines := splitFileLines(string(data))
 		var images []Result
@@ -243,38 +268,92 @@ func Apply(results []Result) (int, error) {
 			}
 			lines, err = setScalar(lines, r.Pin.version, "version", r.LatestVersion)
 			if err != nil {
-				return moved, fmt.Errorf("%s: %w", f, err)
+				return moved, nil, fmt.Errorf("%s: %w", f, err)
 			}
 			lines, err = setScalar(lines, r.Pin.source, "url", r.LatestURL)
 			if err != nil {
-				return moved, fmt.Errorf("%s: %w", f, err)
+				return moved, nil, fmt.Errorf("%s: %w", f, err)
 			}
 			lines, err = setScalar(lines, r.Pin.digest, "sha256", r.LatestSHA256)
 			if err != nil {
-				return moved, fmt.Errorf("%s: %w", f, err)
+				return moved, nil, fmt.Errorf("%s: %w", f, err)
 			}
 			moved++
+			moves = append(moves, Move{
+				Kind:      "artifact",
+				File:      f,
+				Name:      r.Pin.Name,
+				URL:       r.Pin.URL,
+				OldValue:  r.Pin.Version,
+				NewValue:  r.LatestVersion,
+				OldURL:    r.Pin.URL,
+				NewURL:    r.LatestURL,
+				OldSHA256: r.Pin.SHA256,
+				NewSHA256: r.LatestSHA256,
+			})
 		}
 		sortImageResults(images)
 		for _, r := range images {
 			lines, err = applyImage(lines, r)
 			if err != nil {
-				return moved, fmt.Errorf("%s: %w", f, err)
+				return moved, nil, fmt.Errorf("%s: %w", f, err)
 			}
 			moved++
+			moves = append(moves, Move{
+				Kind:                      "platform",
+				File:                      f,
+				Name:                      r.Pin.Name,
+				Image:                     r.Pin.Image,
+				OldValue:                  r.Pin.Digest,
+				NewValue:                  r.LatestDigest,
+				DigestType:                r.LatestDigestType,
+				NeedsEntitledConfirmation: r.NeedsEntitledConfirmation,
+			})
 		}
 		out := joinFileLines(lines)
 		if err := reparseYAML(out); err != nil {
-			return moved, fmt.Errorf("%s: rewritten file does not parse: %w", f, err)
+			return moved, nil, fmt.Errorf("%s: rewritten file does not parse: %w", f, err)
 		}
 		writes = append(writes, pending{path: f, data: []byte(out)})
 	}
 	for _, w := range writes {
 		if err := os.WriteFile(w.path, w.data, 0o644); err != nil {
-			return moved, err
+			return moved, nil, err
 		}
 	}
-	return moved, nil
+	sort.SliceStable(moves, func(i, j int) bool {
+		a, b := moves[i], moves[j]
+		if a.File != b.File {
+			return a.File < b.File
+		}
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		if a.Image != b.Image {
+			return a.Image < b.Image
+		}
+		if a.OldValue != b.OldValue {
+			return a.OldValue < b.OldValue
+		}
+		return a.NewValue < b.NewValue
+	})
+	return moved, moves, nil
+}
+
+// WriteMoves writes the moved pins as sorted, deterministic JSON.
+func WriteMoves(path string, moves []Move) error {
+	if moves == nil {
+		moves = []Move{}
+	}
+	data, err := json.MarshalIndent(moves, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return os.WriteFile(path, data, 0o644)
 }
 
 func splitFileLines(text string) []fileLine {
@@ -444,8 +523,12 @@ func findInFile(path string) ([]Pin, error) {
 		if p, ok := findPlatformPin(&doc, path); ok {
 			out = append(out, p)
 		}
+		docName := ""
+		if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
+			docName = mappingScalar(mappingValue(doc.Content[0], "metadata"), "name")
+		}
 		walk(&doc, nil, func(n, parent *yaml.Node) {
-			if p, ok := pinOf(n, parent, path); ok {
+			if p, ok := pinOf(n, parent, path, docName); ok {
 				out = append(out, p)
 			}
 		})
@@ -467,7 +550,7 @@ func walk(n, parent *yaml.Node, fn func(n, parent *yaml.Node)) {
 // version beside the source (`spec.version`, `spec.source.url`), an extension
 // source keeps all three together, so the version is looked for in the mapping
 // and then in its parent.
-func pinOf(n, parent *yaml.Node, path string) (Pin, bool) {
+func pinOf(n, parent *yaml.Node, path, docName string) (Pin, bool) {
 	if n.Kind != yaml.MappingNode {
 		return Pin{}, false
 	}
@@ -503,6 +586,14 @@ func pinOf(n, parent *yaml.Node, path string) (Pin, bool) {
 	}
 	p.Version = version
 	p.version = scalar{line: versionNode.Line, style: versionNode.Style}
+	p.Name = docName
+	if parent != nil {
+		if uuid := mappingScalar(parent, "uuid"); uuid != "" {
+			p.Name = uuid
+		} else if name := mappingScalar(parent, "name"); name != "" {
+			p.Name = name
+		}
+	}
 	return p, true
 }
 
