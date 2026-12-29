@@ -442,6 +442,15 @@ func ApplyWithMoves(results []Result) (int, []Move, error) {
 
 // WriteMoves writes the moved pins as sorted, deterministic JSON.
 func WriteMoves(path string, moves []Move) error {
+	var buffer strings.Builder
+	if err := WriteMovesTo(&buffer, moves); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(buffer.String()), 0o644)
+}
+
+// WriteMovesTo writes the sorted, deterministic JSON to w.
+func WriteMovesTo(w io.Writer, moves []Move) error {
 	if moves == nil {
 		moves = []Move{}
 	}
@@ -450,7 +459,8 @@ func WriteMoves(path string, moves []Move) error {
 		return err
 	}
 	data = append(data, '\n')
-	return os.WriteFile(path, data, 0o644)
+	_, err = w.Write(data)
+	return err
 }
 
 func splitFileLines(text string) []fileLine {

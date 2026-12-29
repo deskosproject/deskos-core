@@ -65,6 +65,10 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/track-artifact"
+          if [ -e "$RUNNER_TEMP/track-artifact/moves.json" ] || [ -L "$RUNNER_TEMP/track-artifact/moves.json" ]; then
+            echo "::error::moves JSON already exists: $RUNNER_TEMP/track-artifact/moves.json" >&2
+            exit 1
+          fi
           ./bin/deskosctl track --fresh --write \
             --moves-out "$RUNNER_TEMP/track-artifact/moves.json" \
             --rules track.yaml resources | tee "$RUNNER_TEMP/track.out"

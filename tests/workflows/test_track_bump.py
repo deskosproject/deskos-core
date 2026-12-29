@@ -1556,6 +1556,8 @@ class WorkflowPolicy(unittest.TestCase):
         self.assertIn("published status response", text)
         self.assertIn("Build deskosctl from main", text)
         self.assertIn("--deskosctl \"$deskosctl\"", text)
+        self.assertIn("moves JSON already exists", text)
+        self.assertIn('-L "$RUNNER_TEMP/track-artifact/moves.json"', text)
         docs = (ROOT / "docs/design/tracking.md").read_text(encoding="utf-8")
         self.assertIn("close the pull", docs)
         self.assertNotIn("/activity?ref=", text)
