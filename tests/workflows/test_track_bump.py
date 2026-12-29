@@ -231,15 +231,15 @@ RUN --mount=type=tmpfs,target=/var/lib/rhsm \\
 """
 
 
-def publish_script() -> str:
+def workflow_step_script(name: str) -> str:
     lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
     start = None
     for index, line in enumerate(lines):
-        if "name: Apply the patch and update the bot branch and pull request" in line:
+        if f"name: {name}" in line:
             start = index
             break
     if start is None:
-        raise AssertionError("publish step not found")
+        raise AssertionError(f"workflow step not found: {name}")
     cursor = start
     while not lines[cursor].strip().startswith("run: |"):
         cursor += 1
@@ -254,6 +254,10 @@ def publish_script() -> str:
         out.append(line[content_indent:] if len(line) >= content_indent else "")
         cursor += 1
     return "\n".join(out) + "\n"
+
+
+def publish_script() -> str:
+    return workflow_step_script("Apply the patch and update the bot branch and pull request")
 
 
 class ContainerfileParsing(unittest.TestCase):
@@ -1424,6 +1428,59 @@ class WorkflowPolicy(unittest.TestCase):
         docs = (ROOT / "docs/design/tracking.md").read_text(encoding="utf-8")
         self.assertIn("close the pull", docs)
         self.assertNotIn("/activity?ref=", text)
+
+
+class DryRunEvidence(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bash"), "bash required")
+    def test_dry_run_prints_patch_stat_and_touched_exception_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            init_git_repo(root)
+            write_repo_file(root, "resources/platforms/foo.yaml", scalar_platform())
+            write_repo_file(root, "tests/supply-chain/exceptions-foo.json", exception_record())
+            write_repo_file(root, "tests/supply-chain/exceptions-other.json", exception_record())
+            commit_all(root)
+            write_repo_file(root, "resources/platforms/foo.yaml", scalar_platform(NEWD))
+            write_repo_file(root, "tests/supply-chain/exceptions-foo.json", exception_record(digest=NEWD))
+            artifact = pathlib.Path(tmp) / "track-artifact"
+            artifact.mkdir()
+            (artifact / "body.md").write_text("body\n", encoding="utf-8")
+            output = pathlib.Path(tmp) / "github-output.txt"
+            env = dict(os.environ)
+            env.update({
+                "RUNNER_TEMP": tmp,
+                "GITHUB_OUTPUT": str(output),
+                "DRY_RUN": "true",
+            })
+            result = subprocess.run(
+                ["bash", "-c", workflow_step_script("Build the patch and verify changed paths")],
+                cwd=root,
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("track patch stat:", result.stdout)
+            self.assertIn("resources/platforms/foo.yaml", result.stdout)
+            self.assertIn("track exception record changes:", result.stdout)
+            self.assertIn("tests/supply-chain/exceptions-foo.json", result.stdout)
+            self.assertIn(f"-    \"digest\": \"{OLDD}\"", result.stdout)
+            self.assertIn(f"+    \"digest\": \"{NEWD}\"", result.stdout)
+            self.assertNotIn("exceptions-other.json", result.stdout)
+            self.assertIn("changed=true", output.read_text(encoding="utf-8"))
+            env["DRY_RUN"] = "false"
+            output.unlink()
+            result = subprocess.run(
+                ["bash", "-c", workflow_step_script("Build the patch and verify changed paths")],
+                cwd=root,
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("track patch stat:", result.stdout)
+            self.assertNotIn("track exception record changes:", result.stdout)
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "bash and jq required")

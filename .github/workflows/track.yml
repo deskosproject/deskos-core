@@ -92,6 +92,8 @@ jobs:
       - name: Build the patch and verify changed paths
         if: ${{ !inputs.replay_platform }}
         id: changes
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
           patch="$RUNNER_TEMP/track-artifact/track.patch"
@@ -122,6 +124,20 @@ jobs:
                 exit 1
               fi
             done
+            if [ "${DRY_RUN:-false}" = "true" ]; then
+              echo "track patch stat:"
+              git diff --stat HEAD
+              exception_paths=()
+              while IFS= read -r f; do
+                case "$f" in
+                  tests/supply-chain/exceptions*.json) exception_paths+=("$f") ;;
+                esac
+              done < "$RUNNER_TEMP/track-artifact/changed.paths"
+              if [ "${#exception_paths[@]}" -gt 0 ]; then
+                echo "track exception record changes:"
+                git diff HEAD -- "${exception_paths[@]}"
+              fi
+            fi
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
