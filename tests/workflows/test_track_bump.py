@@ -1263,6 +1263,37 @@ class Validation(unittest.TestCase):
                 self.validate(root, [move], {"resources/software/deskos.yaml": (old, new)})
             self.assertIn("candidate artifact", str(caught.exception))
 
+    def test_url_scalar_line_must_preserve_text_outside_value(self) -> None:
+        cases = [
+            (
+                "add comment",
+                scalar_artifact("0.27.0", "https://example.test/tool", "1" * 64),
+                scalar_artifact("0.28.0", "https://example.test/tool-new # added", "2" * 64),
+            ),
+            (
+                "remove comment",
+                scalar_artifact("0.27.0", "https://example.test/tool", "1" * 64).replace(
+                    "url: https://example.test/tool", "url: https://example.test/tool  # keep"
+                ),
+                scalar_artifact("0.28.0", "https://example.test/tool-new", "2" * 64),
+            ),
+        ]
+        move = artifact_move(
+            "deskos", "resources/software/deskos.yaml", "0.27.0", "0.28.0",
+            "https://example.test/tool", "https://example.test/tool-new",
+            "1" * 64, "2" * 64,
+        )
+        for name, old, new in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp) / "repo"
+                root.mkdir()
+                write_repo_file(root, "track.yaml", TRACK_YAML)
+                write_repo_file(root, ".github/matrices/image-publish.json", "[]")
+                write_repo_file(root, "resources/software/deskos.yaml", old)
+                with self.assertRaises(ValueError) as caught:
+                    self.validate(root, [move], {"resources/software/deskos.yaml": (old, new)})
+                self.assertIn("changed text outside its scalar value", str(caught.exception))
+
     def test_quoted_uuid_and_alternate_content_bind_through_go(self) -> None:
         fedora_old = (ROOT / "resources/platforms/fedora-45.yaml").read_text(encoding="utf-8")
         pins = repo_pins()

@@ -94,25 +94,21 @@ def list_pins(deskosctl: str, tree_root: pathlib.Path) -> list[PinRecord]:
         binary = (pathlib.Path.cwd() / binary).resolve()
     if not binary.is_file():
         raise RuntimeError(f"deskosctl binary {binary} not found")
-    with tempfile.TemporaryDirectory() as tmp:
-        out_path = pathlib.Path(tmp) / "pins.json"
-        result = subprocess.run(
-            [
-                str(binary), "track", "--list-pins-json", str(out_path),
-                "--rules", "track.yaml", "resources",
-            ],
-            cwd=tree_root,
-            text=True,
-            capture_output=True,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "deskosctl pin list failed")
-        if not out_path.is_file():
-            raise RuntimeError("deskosctl did not write the pin list")
-        try:
-            rows = json.loads(read_raw_text(out_path))
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"pin list is not JSON: {exc}") from exc
+    result = subprocess.run(
+        [
+            str(binary), "track", "--list-pins-json",
+            "--rules", "track.yaml", "resources",
+        ],
+        cwd=tree_root,
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "deskosctl pin list failed")
+    try:
+        rows = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"pin list is not JSON: {exc}") from exc
     if not isinstance(rows, list):
         raise ValueError("pin list is not a list")
     records: list[PinRecord] = []
@@ -531,6 +527,74 @@ def check_generated_comment(line: str, image: str, digest_type: str) -> None:
         )
 
 
+def split_text_eol(line: str) -> tuple[str, str]:
+    if line.endswith("\r\n"):
+        return line[:-2], "\r\n"
+    if line.endswith("\n"):
+        return line[:-1], "\n"
+    return line, ""
+
+
+def expected_scalar_line(line: str, key: str, old_value: str, new_value: str) -> str:
+    body, eol = split_text_eol(line)
+    match = re.match(r'^([ \t]*(?:"?' + re.escape(key) + r'"?):[ \t]*)(.*)$', body, re.S)
+    if match is None:
+        raise ValueError(f"line does not declare a {key} scalar")
+    prefix = match.group(1)
+    rest = match.group(2)
+    if not rest:
+        raise ValueError(f"line has no {key} scalar value")
+    if rest[0] in ("'", '"'):
+        quote = rest[0]
+        end = 1
+        if quote == "'":
+            chars = []
+            while end < len(rest):
+                if rest[end] == "'":
+                    if end + 1 < len(rest) and rest[end + 1] == "'":
+                        chars.append("'")
+                        end += 2
+                        continue
+                    end += 1
+                    break
+                chars.append(rest[end])
+                end += 1
+            else:
+                raise ValueError(f"unterminated single-quoted {key} scalar")
+            decoded = "".join(chars)
+        else:
+            while end < len(rest):
+                if rest[end] == "\\" and end + 1 < len(rest):
+                    end += 2
+                    continue
+                if rest[end] == '"':
+                    end += 1
+                    break
+                end += 1
+            else:
+                raise ValueError(f"unterminated double-quoted {key} scalar")
+            try:
+                decoded = json.loads(rest[:end])
+                if not isinstance(decoded, str):
+                    raise ValueError
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise ValueError(f"cannot decode double-quoted {key} scalar") from exc
+        if decoded != old_value:
+            raise ValueError(f"{key} scalar is {decoded!r}, expected {old_value!r}")
+        suffix = rest[end:]
+        return prefix + quote + new_value + quote + suffix + eol
+    end = len(rest)
+    for index, char in enumerate(rest):
+        if char in " \t":
+            end = index
+            break
+    token = rest[:end]
+    if token != old_value:
+        raise ValueError(f"{key} scalar is {token!r}, expected {old_value!r}")
+    suffix = rest[end:]
+    return prefix + new_value + suffix + eol
+
+
 def validate_move_files(
     moves: list[Move],
     changes: dict[str, tuple[str, str]],
@@ -658,9 +722,34 @@ def validate_move_files(
         for move in by_file[file_rel]:
             base_pin, candidate_pin = bound[move_key(move)]
             if base_pin.kind == "platform":
-                for field in ("image", "digest"):
-                    allowed_old.add(base_pin.lines[field] - 1)
-                    allowed_new.add(candidate_pin.lines[field] - 1)
+                scalar_fields = [
+                    ("image", base_pin.image, candidate_pin.image),
+                    ("digest", base_pin.digest, candidate_pin.digest),
+                ]
+            else:
+                scalar_fields = [
+                    ("version", base_pin.version, candidate_pin.version),
+                    ("url", base_pin.url, candidate_pin.url),
+                    ("sha256", base_pin.sha256, candidate_pin.sha256),
+                ]
+            for field, old_value, new_value in scalar_fields:
+                old_index = base_pin.lines[field] - 1
+                new_index = candidate_pin.lines[field] - 1
+                if old_index < 0 or old_index >= len(old_lines) or new_index < 0 or new_index >= len(new_lines):
+                    raise ValueError(f"{file_rel}: scalar {field} line is out of range")
+                try:
+                    expected_line = expected_scalar_line(
+                        old_lines[old_index], field, old_value, new_value
+                    )
+                except ValueError as exc:
+                    raise ValueError(f"{file_rel}:{old_index + 1}: {exc}") from exc
+                if new_lines[new_index] != expected_line:
+                    raise ValueError(
+                        f"{file_rel}:{new_index + 1}: {field} line changed text outside its scalar value"
+                    )
+                allowed_old.add(old_index)
+                allowed_new.add(new_index)
+            if base_pin.kind == "platform":
                 digest_index = candidate_pin.lines["digest"] - 1
                 if digest_index < 1:
                     raise ValueError(f"{file_rel}: generated comment line is missing above digest")
@@ -677,10 +766,6 @@ def validate_move_files(
                     old_comment_body = old_lines[old_digest_index - 1].rstrip("\r\n")
                     if GENERATED_COMMENT_ANY_RE.match(old_comment_body):
                         allowed_old.add(old_digest_index - 1)
-            else:
-                for field in ("version", "url", "sha256"):
-                    allowed_old.add(base_pin.lines[field] - 1)
-                    allowed_new.add(candidate_pin.lines[field] - 1)
         matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
         for tag, i1, i2, j1, j2 in matcher.get_opcodes():
             if tag == "equal":

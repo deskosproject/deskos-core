@@ -145,14 +145,15 @@ func PinRecords(pins []Pin, images []ImageRule) []PinRecord {
 	return records
 }
 
-// WritePinList writes the deterministic JSON list of pins.
-func WritePinList(path string, pins []Pin, images []ImageRule) error {
+// WritePinList writes the deterministic JSON list of pins to w.
+func WritePinList(w io.Writer, pins []Pin, images []ImageRule) error {
 	data, err := json.MarshalIndent(PinRecords(pins, images), "", "  ")
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
-	return os.WriteFile(path, data, 0o644)
+	_, err = w.Write(data)
+	return err
 }
 
 // Result is what a check found for one pin.

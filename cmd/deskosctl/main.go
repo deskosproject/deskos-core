@@ -33,7 +33,7 @@ Usage:
   deskosctl plan [--no-core] ROOT... --workstation NAME [--format text|json]
   deskosctl render [--no-core] ROOT... --workstation NAME --backend containerfile --output DIR
   deskosctl sbom [--no-core] ROOT... --workstation NAME [--output FILE]
-  deskosctl track [--fresh] [--write] [--moves-out FILE] [--list-pins-json FILE] [--rules FILE] ROOT...
+  deskosctl track [--fresh] [--write] [--moves-out FILE] [--list-pins-json] [--rules FILE] ROOT...
   deskosctl core export DIR
   deskosctl version
 
@@ -102,47 +102,71 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-// validateMovesOutPath rejects an output path that cannot be written before
-// Apply, or that names any input file.
-func validateMovesOutPath(path string, inputs []string) error {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return fmt.Errorf("--moves-out %s: %w", path, err)
+// validateMovesOutPath resolves the real parent directory, rejects output
+// paths that cannot be written before Apply, and rejects input collisions.
+func validateMovesOutPath(path string, inputs []string) (string, error) {
+	if path == "" {
+		return "", errors.New("--moves-out path is empty")
 	}
-	if info, err := os.Lstat(abs); err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("--moves-out %s must be a regular file path", path)
+	trimmed := strings.TrimRight(path, string(os.PathSeparator))
+	if trimmed == "" {
+		return "", fmt.Errorf("--moves-out %s must name a file", path)
+	}
+	index := strings.LastIndexAny(trimmed, `/\`)
+	rawParent := "."
+	base := trimmed
+	if index >= 0 {
+		rawParent = trimmed[:index]
+		if rawParent == "" {
+			rawParent = string(os.PathSeparator)
+		}
+		base = trimmed[index+1:]
+	}
+	if base == "" || base == "." || base == ".." {
+		return "", fmt.Errorf("--moves-out %s must name a file", path)
+	}
+	resolvedParent, err := filepath.EvalSymlinks(rawParent)
+	if err != nil {
+		return "", fmt.Errorf("--moves-out directory %s: %w", rawParent, err)
+	}
+	parentAbs, err := filepath.Abs(resolvedParent)
+	if err != nil {
+		return "", fmt.Errorf("--moves-out directory %s: %w", resolvedParent, err)
+	}
+	parentInfo, err := os.Stat(parentAbs)
+	if err != nil {
+		return "", fmt.Errorf("--moves-out directory %s: %w", parentAbs, err)
+	}
+	if !parentInfo.IsDir() {
+		return "", fmt.Errorf("--moves-out parent %s is not a directory", parentAbs)
+	}
+	destination := filepath.Join(parentAbs, base)
+	if info, err := os.Lstat(destination); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return "", fmt.Errorf("--moves-out %s must be a regular file path", path)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("--moves-out %s: %w", path, err)
+		return "", fmt.Errorf("--moves-out %s: %w", path, err)
 	}
-	parent := filepath.Dir(abs)
-	info, err := os.Stat(parent)
-	if err != nil {
-		return fmt.Errorf("--moves-out directory %s: %w", parent, err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("--moves-out parent %s is not a directory", parent)
-	}
-	outInfo, outErr := os.Stat(abs)
+	outInfo, outErr := os.Stat(destination)
 	for _, input := range inputs {
 		if input == "" {
 			continue
 		}
 		inAbs, err := filepath.Abs(input)
 		if err != nil {
-			return fmt.Errorf("--moves-out input %s: %w", input, err)
+			return "", fmt.Errorf("--moves-out input %s: %w", input, err)
 		}
-		if filepath.Clean(inAbs) == filepath.Clean(abs) {
-			return fmt.Errorf("--moves-out %s collides with input file %s", path, input)
+		if filepath.Clean(inAbs) == filepath.Clean(destination) {
+			return "", fmt.Errorf("--moves-out %s collides with input file %s", path, input)
 		}
 		if outErr == nil {
 			if inInfo, err := os.Stat(inAbs); err == nil && os.SameFile(outInfo, inInfo) {
-				return fmt.Errorf("--moves-out %s collides with input file %s", path, input)
+				return "", fmt.Errorf("--moves-out %s collides with input file %s", path, input)
 			}
 		}
 	}
-	return nil
+	return destination, nil
 }
 
 // cmdTrack checks checksum-pinned artifacts and platform image digests against upstream.
@@ -151,7 +175,7 @@ func cmdTrack(args []string, stdout io.Writer) error {
 	fresh := fs.Bool("fresh", false, "also resolve newer releases and platform image tags")
 	write := fs.Bool("write", false, "move the pins that resolve to a newer release or digest")
 	movesOut := fs.String("moves-out", "", "write the moved pins as deterministic JSON")
-	listPinsJSON := fs.String("list-pins-json", "", "write the decoded pins as deterministic JSON without network or writes")
+	listPinsJSON := fs.Bool("list-pins-json", false, "write the decoded pins as deterministic JSON to stdout without network or writes")
 	rulesPath := fs.String("rules", "track.yaml", "curated release and platform image rules")
 	token := os.Getenv("GITHUB_TOKEN")
 	roots, err := parse(fs, args)
@@ -164,12 +188,12 @@ func cmdTrack(args []string, stdout io.Writer) error {
 	if *movesOut != "" && !*write {
 		return usageError{"--moves-out needs --write"}
 	}
-	if *listPinsJSON != "" && (*write || *fresh || *movesOut != "") {
+	if *listPinsJSON && (*write || *fresh || *movesOut != "") {
 		return usageError{"--list-pins-json cannot be combined with --fresh, --write or --moves-out"}
 	}
 	var rules []track.Rule
 	var images []track.ImageRule
-	if *write || *fresh || *listPinsJSON != "" {
+	if *write || *fresh || *listPinsJSON {
 		// Without the rules file the check still verifies hashes and platform digests.
 		if _, statErr := os.Stat(*rulesPath); statErr == nil {
 			cfg, loadErr := track.LoadConfig(*rulesPath)
@@ -181,7 +205,7 @@ func cmdTrack(args []string, stdout io.Writer) error {
 			return usageError{"--write needs " + *rulesPath}
 		}
 	}
-	if *listPinsJSON != "" {
+	if *listPinsJSON {
 		pins, err := track.Find(roots)
 		if err != nil {
 			return err
@@ -198,18 +222,20 @@ func cmdTrack(args []string, stdout io.Writer) error {
 				normalized[i].File = filepath.ToSlash(rel)
 			}
 		}
-		if err := track.WritePinList(*listPinsJSON, normalized, images); err != nil {
-			return fmt.Errorf("cannot write pin list %s: %w", *listPinsJSON, err)
+		if err := track.WritePinList(stdout, normalized, images); err != nil {
+			return fmt.Errorf("cannot write pin list: %w", err)
 		}
 		return nil
 	}
+	movesOutResolved := ""
 	if *movesOut != "" {
 		files, err := track.InputFiles(roots)
 		if err != nil {
 			return err
 		}
 		inputs := append([]string{*rulesPath}, files...)
-		if err := validateMovesOutPath(*movesOut, inputs); err != nil {
+		movesOutResolved, err = validateMovesOutPath(*movesOut, inputs)
+		if err != nil {
 			return err
 		}
 	}
@@ -286,7 +312,8 @@ func cmdTrack(args []string, stdout io.Writer) error {
 			for _, r := range results {
 				inputs = append(inputs, r.Pin.File)
 			}
-			if err := validateMovesOutPath(*movesOut, inputs); err != nil {
+			movesOutResolved, err = validateMovesOutPath(*movesOut, inputs)
+			if err != nil {
 				return err
 			}
 		}
@@ -307,8 +334,8 @@ func cmdTrack(args []string, stdout io.Writer) error {
 					normalized[i].File = filepath.ToSlash(rel)
 				}
 			}
-			if err := track.WriteMoves(*movesOut, normalized); err != nil {
-				return fmt.Errorf("pins were moved but writing moves JSON %s failed: %w", *movesOut, err)
+			if err := track.WriteMoves(movesOutResolved, normalized); err != nil {
+				return fmt.Errorf("pins were moved but writing moves JSON %s failed: %w", movesOutResolved, err)
 			}
 		}
 		fmt.Fprintf(stdout, "moved %d pin(s)\n", moved)

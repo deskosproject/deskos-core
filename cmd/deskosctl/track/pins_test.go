@@ -1,9 +1,8 @@
 package track
 
 import (
+	"bytes"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"testing"
 )
 
@@ -67,29 +66,22 @@ spec:
 		artifact.Lines.Version != 22 || artifact.Lines.URL != 24 || artifact.Lines.SHA256 != 25 {
 		t.Fatalf("artifact record = %+v", artifact)
 	}
-	out := filepath.Join(t.TempDir(), "pins.json")
-	if err := WritePinList(out, pins, []ImageRule{{Match: "quay.io/test/repo", Digest: "index"}}); err != nil {
-		t.Fatal(err)
-	}
-	first, err := os.ReadFile(out)
-	if err != nil {
+	var first bytes.Buffer
+	if err := WritePinList(&first, pins, []ImageRule{{Match: "quay.io/test/repo", Digest: "index"}}); err != nil {
 		t.Fatal(err)
 	}
 	var decoded []PinRecord
-	if err := json.Unmarshal(first, &decoded); err != nil {
+	if err := json.Unmarshal(first.Bytes(), &decoded); err != nil {
 		t.Fatal(err)
 	}
 	if len(decoded) != 3 {
 		t.Fatalf("decoded %d records", len(decoded))
 	}
-	if err := WritePinList(out, pins, []ImageRule{{Match: "quay.io/test/repo", Digest: "index"}}); err != nil {
+	var second bytes.Buffer
+	if err := WritePinList(&second, pins, []ImageRule{{Match: "quay.io/test/repo", Digest: "index"}}); err != nil {
 		t.Fatal(err)
 	}
-	second, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(first) != string(second) {
-		t.Fatalf("pin list is not deterministic:\n%s\n%s", first, second)
+	if first.String() != second.String() {
+		t.Fatalf("pin list is not deterministic:\n%s\n%s", first.String(), second.String())
 	}
 }
