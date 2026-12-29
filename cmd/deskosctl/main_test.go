@@ -484,3 +484,76 @@ func TestTrackCLIWriteFailClosedOnAmbiguousIndex(t *testing.T) {
 		t.Fatalf("ambiguous index changed the file:\n%s", after)
 	}
 }
+
+func TestValidateMovesOutPath(t *testing.T) {
+	dir := t.TempDir()
+	platformPath := filepath.Join(dir, "platform.yaml")
+	rulesPath := filepath.Join(dir, "track.yaml")
+	for _, path := range []string{platformPath, rulesPath} {
+		if err := os.WriteFile(path, []byte("x: y\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	valid := filepath.Join(dir, "moves.json")
+	if err := validateMovesOutPath(valid, []string{rulesPath, platformPath}); err != nil {
+		t.Fatalf("valid output rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		path   string
+		inputs []string
+		want   string
+	}{
+		{"platform", platformPath, []string{rulesPath, platformPath}, "collides"},
+		{"rules", rulesPath, []string{rulesPath, platformPath}, "collides"},
+		{"directory", dir, []string{rulesPath}, "regular file"},
+		{"missing parent", filepath.Join(dir, "missing", "moves.json"), []string{rulesPath}, "directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateMovesOutPath(tc.path, tc.inputs)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(platformPath, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateMovesOutPath(link, []string{platformPath}); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("symlink output error = %v", err)
+	}
+}
+
+func TestTrackCLIMovesOutRejectsBadPathBeforeApply(t *testing.T) {
+	dir, rules := cliPlatformFile(t, cliDigest("old"))
+	path := filepath.Join(dir, "platform.yaml")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut := runCLI("track", "--fresh", "--write", "--moves-out", filepath.Join(dir, "missing", "moves.json"), "--rules", rules, dir)
+	if code == exitOK {
+		t.Fatal("track accepted a moves-out path in a missing directory")
+	}
+	if !strings.Contains(errOut, "--moves-out directory") {
+		t.Fatalf("stderr = %s", errOut)
+	}
+	code, _, errOut = runCLI("track", "--fresh", "--write", "--moves-out", rules, "--rules", rules, dir)
+	if code == exitOK {
+		t.Fatal("track accepted moves-out equal to its rules input")
+	}
+	if !strings.Contains(errOut, "collides with input file") {
+		t.Fatalf("stderr = %s", errOut)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("invalid moves-out changed the platform:\n%s", after)
+	}
+	if data, err := os.ReadFile(rules); err != nil || string(data) != "images:\n  - match: quay.io/test/repo\n    digest: index\n" {
+		t.Fatalf("rules input changed: %v %s", err, data)
+	}
+}

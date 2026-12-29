@@ -58,6 +58,346 @@ def scalar_line_re(key: str) -> re.Pattern[str]:
     return pattern
 
 
+class YamlMap(dict):
+    """A parsed YAML mapping with the source line of each key."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.key_lines: dict[str, int] = {}
+
+
+def strip_yaml_comment(text: str) -> str:
+    quote = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == quote:
+                if quote == "'" and index + 1 < len(text) and text[index + 1] == "'":
+                    index += 2
+                    continue
+                quote = ""
+        elif char in ("'", '"'):
+            quote = char
+        elif char == "#" and (index == 0 or text[index - 1] in " \t"):
+            return text[:index]
+        index += 1
+    return text
+
+
+def parse_yaml_scalar(raw: str) -> str:
+    value = raw.strip()
+    if value.startswith("'"):
+        end = 1
+        chars = []
+        while end < len(value):
+            if value[end] == "'":
+                if end + 1 < len(value) and value[end + 1] == "'":
+                    chars.append("'")
+                    end += 2
+                    continue
+                return "".join(chars)
+            chars.append(value[end])
+            end += 1
+        raise ValueError(f"unterminated single-quoted scalar {raw!r}")
+    if value.startswith('"'):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return value.strip('"')
+        if isinstance(parsed, str):
+            return parsed
+    return value
+
+
+def split_yaml_key(content: str) -> tuple[str, str | None] | None:
+    match = re.match(r"^([A-Za-z0-9_.-]+):(?:[ \t]+(.*))?$", content)
+    if not match:
+        return None
+    rest = match.group(2)
+    if rest is not None:
+        rest = rest.strip()
+    return match.group(1), rest
+
+
+class YamlSubsetParser:
+    """Parse the block mappings and sequences used by DeskOS resource files."""
+
+    def __init__(self, tokens: list[tuple[int, str, int]]) -> None:
+        self.tokens = tokens
+
+    def parse_block(self, index: int, indent: int) -> tuple[object, int]:
+        if index >= len(self.tokens):
+            return None, index
+        token_indent, content, _line = self.tokens[index]
+        if token_indent < indent:
+            return None, index
+        if content == "-" or content.startswith("- "):
+            return self.parse_sequence(index, token_indent)
+        return self.parse_mapping(index, token_indent)
+
+    def parse_mapping(self, index: int, indent: int) -> tuple[YamlMap, int]:
+        result = YamlMap()
+        while index < len(self.tokens):
+            token_indent, content, line_no = self.tokens[index]
+            if token_indent < indent:
+                break
+            if token_indent > indent:
+                index += 1
+                continue
+            if content == "-" or content.startswith("- "):
+                break
+            pair = split_yaml_key(content)
+            if pair is None:
+                index += 1
+                continue
+            key, rest = pair
+            result.key_lines[key] = line_no
+            index += 1
+            if rest is None or rest == "":
+                if index < len(self.tokens) and self.tokens[index][0] > indent:
+                    value, index = self.parse_block(index, self.tokens[index][0])
+                else:
+                    value = None
+            elif rest.startswith(("|", ">")):
+                while index < len(self.tokens) and self.tokens[index][0] > indent:
+                    index += 1
+                value = ""
+            else:
+                value = parse_yaml_scalar(rest)
+                while index < len(self.tokens) and self.tokens[index][0] > indent:
+                    index += 1
+            result[key] = value
+        return result, index
+
+    def parse_sequence(self, index: int, indent: int) -> tuple[list[object], int]:
+        result: list[object] = []
+        while index < len(self.tokens):
+            token_indent, content, line_no = self.tokens[index]
+            if token_indent < indent:
+                break
+            if token_indent != indent:
+                index += 1
+                continue
+            if not (content == "-" or content.startswith("- ")):
+                break
+            rest = content[2:].strip() if content.startswith("- ") else ""
+            index += 1
+            end = index
+            while end < len(self.tokens) and self.tokens[end][0] > indent:
+                end += 1
+            if rest == "":
+                if index < end:
+                    value, _ = self.parse_block(index, self.tokens[index][0])
+                else:
+                    value = None
+            elif split_yaml_key(rest) is not None:
+                virtual = [(indent + 2, rest, line_no)] + self.tokens[index:end]
+                value, _ = YamlSubsetParser(virtual).parse_block(0, indent + 2)
+            else:
+                value = parse_yaml_scalar(rest)
+            index = end
+            result.append(value)
+        return result, index
+
+
+def parse_yaml_documents(text: str) -> list[YamlMap]:
+    documents: list[list[tuple[int, str]]] = []
+    current: list[tuple[int, str]] = []
+    for line_no, raw in enumerate(text.splitlines(), 1):
+        if re.match(r"^(?:---|\.\.\.)\s*(?:#.*)?$", raw):
+            if current:
+                documents.append(current)
+                current = []
+            continue
+        current.append((line_no, raw))
+    if current:
+        documents.append(current)
+    parsed: list[YamlMap] = []
+    for lines in documents:
+        tokens: list[tuple[int, str, int]] = []
+        for line_no, raw in lines:
+            stripped = raw.lstrip(" ")
+            indent = len(raw) - len(stripped)
+            if not stripped.strip() or stripped.startswith("#"):
+                continue
+            content = strip_yaml_comment(stripped).rstrip()
+            if not content:
+                continue
+            tokens.append((indent, content, line_no))
+        if not tokens:
+            continue
+        value, _ = YamlSubsetParser(tokens).parse_block(0, tokens[0][0])
+        if isinstance(value, YamlMap):
+            parsed.append(value)
+    return parsed
+
+
+def doc_metadata_name(doc: YamlMap) -> str:
+    metadata = doc.get("metadata")
+    if isinstance(metadata, dict) and isinstance(metadata.get("name"), str):
+        return metadata["name"]
+    return ""
+
+
+@dataclasses.dataclass
+class SourcePin:
+    doc_name: str
+    name: str
+    version: str
+    url: str
+    sha256: str
+    version_line: int
+    url_line: int
+    sha256_line: int
+
+
+def artifact_sources_in_mapping(node: YamlMap, parent: YamlMap | None, doc_name: str, out: list[SourcePin]) -> None:
+    url = node.get("url")
+    sha = node.get("sha256")
+    version = node.get("version")
+    if not isinstance(version, str) or not version:
+        if isinstance(parent, dict) and isinstance(parent.get("version"), str):
+            version = parent.get("version")
+        else:
+            version = ""
+    if isinstance(url, str) and url and isinstance(sha, str) and sha and isinstance(version, str) and version:
+        name = doc_name
+        if isinstance(parent, dict):
+            uuid = parent.get("uuid")
+            parent_name = parent.get("name")
+            if isinstance(uuid, str) and uuid:
+                name = uuid
+            elif isinstance(parent_name, str) and parent_name:
+                name = parent_name
+        version_line = node.key_lines.get("version") or (parent.key_lines.get("version") if isinstance(parent, dict) else 0)
+        url_line = node.key_lines.get("url", 0)
+        sha_line = node.key_lines.get("sha256", 0)
+        if version_line and url_line and sha_line:
+            out.append(SourcePin(doc_name, name, version, url, sha, version_line, url_line, sha_line))
+
+
+def walk_artifact_sources(node: object, parent: YamlMap | None, doc_name: str, out: list[SourcePin]) -> None:
+    if isinstance(node, YamlMap):
+        artifact_sources_in_mapping(node, parent, doc_name, out)
+        for child in node.values():
+            walk_artifact_sources(child, node, doc_name, out)
+    elif isinstance(node, list):
+        for item in node:
+            walk_artifact_sources(item, None, doc_name, out)
+
+
+def artifact_sources(text: str) -> list[SourcePin]:
+    out: list[SourcePin] = []
+    for doc in parse_yaml_documents(text):
+        walk_artifact_sources(doc, None, doc_metadata_name(doc), out)
+    return out
+
+
+@dataclasses.dataclass
+class PlatformDocument:
+    name: str
+    image: str
+    digest: str
+    image_line: int
+    digest_line: int
+
+
+def platform_documents(text: str) -> list[PlatformDocument]:
+    out: list[PlatformDocument] = []
+    for doc in parse_yaml_documents(text):
+        if doc.get("kind") != "Platform":
+            continue
+        spec = doc.get("spec")
+        bootc = spec.get("bootc") if isinstance(spec, dict) else None
+        if not isinstance(bootc, dict):
+            continue
+        image = bootc.get("image")
+        digest = bootc.get("digest")
+        name = doc_metadata_name(doc)
+        image_line = bootc.key_lines.get("image", 0)
+        digest_line = bootc.key_lines.get("digest", 0)
+        if isinstance(name, str) and name and isinstance(image, str) and image and isinstance(digest, str) and digest and image_line and digest_line:
+            out.append(PlatformDocument(name, image, digest, image_line, digest_line))
+    return out
+
+
+def image_repo(raw: str) -> str:
+    if "@" in raw:
+        raise ValueError(f"{raw} is a digest reference, not a tag")
+    if "/" not in raw:
+        raise ValueError(f"{raw} has no registry host")
+    host, rest = raw.split("/", 1)
+    slash = rest.rfind("/")
+    colon = rest.rfind(":")
+    if colon > slash:
+        rest = rest[:colon]
+    if not host or not rest:
+        raise ValueError(f"{raw} has no repository")
+    return host + "/" + rest
+
+
+def image_tag(raw: str) -> str:
+    if "@" in raw or "/" not in raw:
+        raise ValueError(f"{raw} has no tag")
+    host, rest = raw.split("/", 1)
+    slash = rest.rfind("/")
+    colon = rest.rfind(":")
+    if colon > slash:
+        return rest[colon + 1:]
+    return "latest"
+
+
+def load_image_rules(root: pathlib.Path) -> dict[str, str]:
+    path = root / "track.yaml"
+    if not path.is_file():
+        raise ValueError("track.yaml not found")
+    docs = parse_yaml_documents(read_raw_text(path))
+    if not docs:
+        raise ValueError("track.yaml has no documents")
+    config = docs[0]
+    images = config.get("images") or []
+    if not isinstance(images, list):
+        raise ValueError("track.yaml images is not a list")
+    rules: dict[str, str] = {}
+    for index, row in enumerate(images):
+        if not isinstance(row, dict):
+            raise ValueError(f"track.yaml image rule {index + 1} is not a mapping")
+        match = row.get("match")
+        digest = row.get("digest")
+        if not isinstance(match, str) or not match:
+            raise ValueError(f"track.yaml image rule {index + 1} has no match")
+        if digest not in ("index", "linux/amd64"):
+            raise ValueError(f"track.yaml image rule {index + 1} has invalid digest {digest!r}")
+        repo = match.rstrip("/")
+        if repo in rules and rules[repo] != digest:
+            raise ValueError(f"track.yaml image rules for {repo} conflict")
+        rules[repo] = digest
+    return rules
+
+
+@dataclasses.dataclass
+class BoundPlatform:
+    name: str
+    image: str
+    digest: str
+    digest_type: str
+    entitled: bool
+    image_line: int
+    digest_line: int
+
+
+@dataclasses.dataclass
+class BoundArtifact:
+    name: str
+    version: str
+    url: str
+    sha256: str
+    version_line: int
+    url_line: int
+    sha256_line: int
+
+
 @dataclasses.dataclass
 class PlatformData:
     name: str
@@ -321,11 +661,11 @@ def load_moves(root: pathlib.Path, path: pathlib.Path) -> list[Move]:
                 raise ValueError(f"platform move {name} digests are not canonical sha256")
             if move.digest_type not in ("index", "linux/amd64"):
                 raise ValueError(f"platform move {name} has invalid digest_type {move.digest_type!r}")
-            if move.needs_entitled != (name in ENTITLED_PLATFORMS):
-                raise ValueError(f"platform move {name} has an inconsistent needs_entitled_confirmation")
         else:
             if not move.old_url or not move.new_url:
                 raise ValueError(f"artifact move {name} lacks url values")
+            if move.url != move.old_url:
+                raise ValueError(f"artifact move {name} url does not match old_url")
             if not HEX64_RE.fullmatch(move.old_sha256) or not HEX64_RE.fullmatch(move.new_sha256):
                 raise ValueError(f"artifact move {name} sha256 values are not 64 hex digits")
             if move.needs_entitled:
@@ -405,7 +745,10 @@ class CommentExpectation:
 def validate_generated_comment_line(line: str, expectation: CommentExpectation) -> None:
     body, eol = split_line_eol(line)
     move = expectation.move
-    tag = move.image.rsplit(":", 1)[1] if ":" in move.image else ""
+    try:
+        tag = image_tag(move.image)
+    except ValueError as exc:
+        raise ValueError(f"platform move {move.name} image has no tag") from exc
     if not tag or "/" in tag or "@" in tag:
         raise ValueError(f"platform move {move.name} image has no tag")
     pattern = re.compile(
@@ -421,91 +764,170 @@ def validate_generated_comment_line(line: str, expectation: CommentExpectation) 
         raise ValueError(f"{move.file}: generated comment line ending changed")
 
 
-def validate_move_files(root: pathlib.Path, moves: list[Move], changes: dict[str, tuple[str, str]]) -> None:
+def move_key(move: Move) -> tuple:
+    return (
+        move.kind, move.file, move.name, move.image, move.old_value, move.new_value,
+        move.old_url, move.new_url, move.old_sha256, move.new_sha256, move.digest_type,
+        move.needs_entitled,
+    )
+
+
+def bind_platform_move(
+    file_rel: str,
+    move: Move,
+    documents: list[PlatformDocument],
+    rules: dict[str, str],
+) -> BoundPlatform:
+    candidates = [
+        doc for doc in documents
+        if doc.name == move.name and doc.image == move.image and doc.digest == move.old_value
+    ]
+    if len(candidates) != 1:
+        raise ValueError(
+            f"{file_rel}: platform move {move.name!r} does not match exactly one original Platform document"
+        )
+    doc = candidates[0]
+    try:
+        repo = image_repo(doc.image)
+    except ValueError as exc:
+        raise ValueError(f"{file_rel}: platform image {doc.image!r}: {exc}") from exc
+    if repo not in rules:
+        raise ValueError(f"{file_rel}: platform image {doc.image!r} has no image rule in track.yaml")
+    digest_type = rules[repo]
+    if move.digest_type != digest_type:
+        raise ValueError(
+            f"{file_rel}: platform {doc.name} digest type {move.digest_type!r} does not match track.yaml {digest_type!r}"
+        )
+    entitled = repo.split("/", 1)[0] == "registry.redhat.io"
+    if move.needs_entitled != entitled:
+        raise ValueError(
+            f"{file_rel}: platform {doc.name} needs_entitled_confirmation {move.needs_entitled} does not match identity {entitled}"
+        )
+    return BoundPlatform(
+        name=doc.name,
+        image=doc.image,
+        digest=doc.digest,
+        digest_type=digest_type,
+        entitled=entitled,
+        image_line=doc.image_line,
+        digest_line=doc.digest_line,
+    )
+
+
+def bind_artifact_move(file_rel: str, move: Move, sources: list[SourcePin]) -> BoundArtifact:
+    if move.url != move.old_url:
+        raise ValueError(f"{file_rel}: artifact move {move.name} url does not match old_url")
+    candidates = [
+        source for source in sources
+        if source.name == move.name
+        and source.version == move.old_value
+        and source.url == move.old_url
+        and source.sha256 == move.old_sha256
+    ]
+    if len(candidates) != 1:
+        raise ValueError(
+            f"{file_rel}: artifact move {move.name!r} does not match exactly one original source"
+        )
+    source = candidates[0]
+    return BoundArtifact(
+        name=source.name,
+        version=source.version,
+        url=source.url,
+        sha256=source.sha256,
+        version_line=source.version_line,
+        url_line=source.url_line,
+        sha256_line=source.sha256_line,
+    )
+
+
+def validate_move_files(
+    root: pathlib.Path,
+    moves: list[Move],
+    changes: dict[str, tuple[str, str]],
+) -> dict[tuple, BoundPlatform | BoundArtifact]:
     move_files = sorted({move.file for move in moves})
     changed_yaml = sorted(path for path in changes if path.endswith((".yaml", ".yml")))
     if changed_yaml != move_files:
         extra = sorted(set(changed_yaml) - set(move_files))
         missing = sorted(set(move_files) - set(changed_yaml))
         raise ValueError(f"moves JSON and YAML diff differ: missing={missing} extra={extra}")
+    rules = load_image_rules(root)
     by_file: dict[str, list[Move]] = {}
     for move in moves:
         by_file.setdefault(move.file, []).append(move)
+    bound: dict[tuple, BoundPlatform | BoundArtifact] = {}
     for file_rel in move_files:
         old_text, new_text = changes[file_rel]
         file_moves = by_file[file_rel]
         platform_moves = [move for move in file_moves if move.kind == "platform"]
         artifact_moves = [move for move in file_moves if move.kind == "artifact"]
-        if len(platform_moves) > 1:
-            raise ValueError(f"{file_rel}: multiple platform moves in one file are not supported")
         old_lines = old_text.splitlines(keepends=True)
-        expected: list[str | CommentExpectation] = list(old_lines)
+        documents = platform_documents(old_text)
+        sources = artifact_sources(old_text)
+        edits: dict[int, str | CommentExpectation] = {}
+        inserts: dict[int, CommentExpectation] = {}
+
+        def add_edit(index: int, value: str | CommentExpectation, what: str) -> None:
+            if index in edits:
+                raise ValueError(f"{file_rel}: two moves change line {index + 1} ({what})")
+            edits[index] = value
+
         for move in platform_moves:
-            image_values = []
-            for line in old_lines:
-                parsed = parse_scalar_line(line, "image")
-                if parsed is not None:
-                    image_values.append(parsed[0])
-            if not image_values or any(value != move.image for value in image_values):
-                raise ValueError(
-                    f"{file_rel}: platform image {image_values!r} does not match moves JSON {move.image!r}"
-                )
-            digest_hits = [
-                (index, line)
-                for index, line in enumerate(expected)
-                if isinstance(line, str)
-                and (parsed := parse_scalar_line(line, "digest")) is not None
-                and parsed[0] == move.old_value
-            ]
-            if len(digest_hits) != 1:
-                raise ValueError(
-                    f"{file_rel}: expected one Platform digest {move.old_value}, found {len(digest_hits)}"
-                )
-            digest_index, digest_line = digest_hits[0]
+            identity = bind_platform_move(file_rel, move, documents, rules)
+            bound[move_key(move)] = identity
+            digest_index = identity.digest_line - 1
+            if digest_index < 0 or digest_index >= len(old_lines):
+                raise ValueError(f"{file_rel}: Platform digest line is out of range")
+            digest_line = old_lines[digest_index]
+            parsed = parse_scalar_line(digest_line, "digest")
+            if parsed is None or parsed[0] != move.old_value:
+                raise ValueError(f"{file_rel}: Platform digest line does not match moves JSON")
             new_digest_line = replace_scalar_line(digest_line, "digest", move.old_value, move.new_value)
             digest_body, digest_eol = split_line_eol(digest_line)
             indent = digest_body[: len(digest_body) - len(digest_body.lstrip(" \t"))]
             old_comment_index = digest_index - 1
             old_comment = None
-            if old_comment_index >= 0 and isinstance(expected[old_comment_index], str):
-                comment_body, _ = split_line_eol(expected[old_comment_index])
+            if old_comment_index >= 0:
+                comment_body, _ = split_line_eol(old_lines[old_comment_index])
                 if GENERATED_COMMENT_ANY_RE.match(comment_body):
-                    old_comment = expected[old_comment_index]
+                    old_comment = old_lines[old_comment_index]
             if old_comment is not None:
                 _, comment_eol = split_line_eol(old_comment)
-                expected[old_comment_index] = CommentExpectation(move, indent, comment_eol)
-                expected[digest_index] = new_digest_line
+                add_edit(old_comment_index, CommentExpectation(move, indent, comment_eol), "generated comment")
+                add_edit(digest_index, new_digest_line, "digest")
             else:
-                expected[digest_index] = new_digest_line
-                expected.insert(digest_index, CommentExpectation(move, indent, digest_eol))
-        consumed: set[tuple[str, int]] = set()
+                if digest_index in inserts:
+                    raise ValueError(f"{file_rel}: duplicate generated comment insertion at line {digest_index + 1}")
+                inserts[digest_index] = CommentExpectation(move, indent, digest_eol)
+                add_edit(digest_index, new_digest_line, "digest")
+
         for move in artifact_moves:
+            identity = bind_artifact_move(file_rel, move, sources)
+            bound[move_key(move)] = identity
             changed = False
-            for key, old_val, new_val in (
-                ("version", move.old_value, move.new_value),
-                ("url", move.old_url, move.new_url),
-                ("sha256", move.old_sha256, move.new_sha256),
+            for key, old_val, new_val, line_no in (
+                ("version", move.old_value, move.new_value, identity.version_line),
+                ("url", move.old_url, move.new_url, identity.url_line),
+                ("sha256", move.old_sha256, move.new_sha256, identity.sha256_line),
             ):
-                match_index = None
-                for index, line in enumerate(expected):
-                    if not isinstance(line, str) or (key, index) in consumed:
-                        continue
-                    parsed = parse_scalar_line(line, key)
-                    if parsed is not None and parsed[0] == old_val:
-                        match_index = index
-                        break
-                if match_index is None:
-                    raise ValueError(
-                        f"{file_rel}: artifact move {move.name} has no {key} scalar matching {old_val!r}"
-                    )
-                consumed.add((key, match_index))
-                line = expected[match_index]
-                assert isinstance(line, str)
-                expected[match_index] = replace_scalar_line(line, key, old_val, new_val)
+                index = line_no - 1
+                if index < 0 or index >= len(old_lines):
+                    raise ValueError(f"{file_rel}: artifact {move.name} {key} line is out of range")
+                line = old_lines[index]
+                parsed = parse_scalar_line(line, key)
+                if parsed is None or parsed[0] != old_val:
+                    raise ValueError(f"{file_rel}: artifact {move.name} {key} line does not match moves JSON")
+                add_edit(index, replace_scalar_line(line, key, old_val, new_val), f"{key} of {move.name}")
                 if old_val != new_val:
                     changed = True
             if not changed:
                 raise ValueError(f"{file_rel}: artifact move {move.name} changes no scalar")
+
+        expected: list[str | CommentExpectation] = []
+        for index, line in enumerate(old_lines):
+            if index in inserts:
+                expected.append(inserts[index])
+            expected.append(edits.get(index, line))
         actual_lines = new_text.splitlines(keepends=True)
         if len(actual_lines) != len(expected):
             raise ValueError(
@@ -521,6 +943,7 @@ def validate_move_files(root: pathlib.Path, moves: list[Move], changes: dict[str
                 raise ValueError(
                     f"{file_rel}:{number}: change outside moves JSON scalar lines or inconsistent with moves"
                 )
+    return bound
 
 
 def git_changes(root: pathlib.Path) -> dict[str, tuple[str, str]]:
@@ -673,27 +1096,35 @@ def validate_full_changes(root: pathlib.Path, moves: list[Move], changes: dict[s
     for path in changes:
         if path.endswith((".yaml", ".yml")) and path not in move_files:
             raise ValueError(f"change outside the track allowlist: {path}")
-    validate_move_files(root, moves, yaml_changes)
+    bound = validate_move_files(root, moves, yaml_changes)
     matrix = load_matrix_rel(root)
     platform_moves = [move for move in moves if move.kind == "platform"]
-    public_moves = {move.name: move for move in platform_moves if move.name not in ENTITLED_PLATFORMS}
-    expected_exceptions: dict[str, Move] = {}
-    for name, move in public_moves.items():
+    public_moves: dict[str, tuple[Move, BoundPlatform]] = {}
+    for move in platform_moves:
+        identity = bound[move_key(move)]
+        if not isinstance(identity, BoundPlatform):
+            raise ValueError(f"platform move {move.name} did not bind to a Platform document")
+        if not identity.entitled:
+            if identity.name in public_moves:
+                raise ValueError(f"multiple moves for platform {identity.name}")
+            public_moves[identity.name] = (move, identity)
+    expected_exceptions: dict[str, tuple[Move, BoundPlatform]] = {}
+    for name, pair in public_moves.items():
         if name not in matrix:
             raise ValueError(f"moved public platform {name} has no exception record in the matrix")
         record_rel = matrix[name]
         if record_rel in expected_exceptions:
             raise ValueError(f"two moved platforms share exception record {record_rel}")
-        expected_exceptions[record_rel] = move
-    for record_rel, move in expected_exceptions.items():
+        expected_exceptions[record_rel] = pair
+    for record_rel, (move, identity) in expected_exceptions.items():
         if record_rel not in changes:
-            raise ValueError(f"exception record {record_rel} was not updated for moved platform {move.name}")
+            raise ValueError(f"exception record {record_rel} was not updated for moved platform {identity.name}")
         old_text, new_text = changes[record_rel]
         record = json.loads(old_text)
         base = record.get("base") or {}
-        if base.get("image") != move.image:
-            raise ValueError(f"{record_rel}: exception base.image does not match {move.image}")
-        expected = update_base_digest_text(old_text, move.old_value, move.new_value)
+        if base.get("image") != identity.image:
+            raise ValueError(f"{record_rel}: exception base.image does not match {identity.image}")
+        expected = update_base_digest_text(old_text, identity.digest, move.new_value)
         if new_text != expected:
             raise ValueError(f"{record_rel}: exception change is not only base.digest from old to new")
     public_names = set(public_moves)
@@ -1133,17 +1564,18 @@ def prepare(
         extra = sorted(set(changes_on_disk) - move_files)
         missing = sorted(move_files - set(changes_on_disk))
         raise ValueError(f"moves JSON and git diff differ: missing={missing} extra={extra}")
-    validate_move_files(root, moves, changes_on_disk)
+    bound = validate_move_files(root, moves, changes_on_disk)
     platform_moves = [move for move in moves if move.kind == "platform"]
     artifact_moves = [move for move in moves if move.kind == "artifact"]
     changes = []
     for move in platform_moves:
-        if move.name in ENTITLED_PLATFORMS:
-            if not move.needs_entitled:
-                raise ValueError(f"{move.name} must carry needs-entitled-confirmation")
+        identity = bound[move_key(move)]
+        if not isinstance(identity, BoundPlatform):
+            raise ValueError(f"platform move {move.name} did not bind to a Platform document")
+        if identity.entitled:
             pin = PlatformData(
-                name=move.name,
-                image=move.image,
+                name=identity.name,
+                image=identity.image,
                 digest=move.new_value,
                 manifest=None,
                 manifest_names=[],
@@ -1151,18 +1583,18 @@ def prepare(
                 file=move.file,
             )
         else:
-            if move.name not in matrix:
-                raise ValueError(f"image publish matrix has no exception record for published platform {move.name}")
-            pin = plan_platform(deskosctl, root / "resources", move.name, runner, root)
+            if identity.name not in matrix:
+                raise ValueError(f"image publish matrix has no exception record for published platform {identity.name}")
+            pin = plan_platform(deskosctl, root / "resources", identity.name, runner, root)
             if pin.entitled:
-                raise ValueError(f"{move.name} must not be planned as a public platform")
-            if pin.image != move.image:
-                raise ValueError(f"plan image {pin.image} does not match moves JSON {move.image}")
+                raise ValueError(f"{identity.name} must not be planned as a public platform")
+            if pin.image != identity.image:
+                raise ValueError(f"plan image {pin.image} does not match Platform document {identity.image}")
             if pin.digest != move.new_value:
                 raise ValueError(f"plan digest {pin.digest} does not match moves JSON {move.new_value}")
             pin.file = move.file
         changes.append(
-            PlatformChange(pin=pin, old_digest=move.old_value, digest_type=move.digest_type)
+            PlatformChange(pin=pin, old_digest=identity.digest, digest_type=identity.digest_type)
         )
     manifest_results: dict[str, ManifestResult] = {}
     manifest_diffs: dict[str, tuple[list[str], list[str]]] = {}

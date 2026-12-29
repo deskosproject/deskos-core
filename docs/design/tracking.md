@@ -114,7 +114,10 @@ adds `needs-entitled-confirmation`. Nothing is published and nothing is merged.
 
 `track --write --moves-out FILE` also writes the moved pins as sorted JSON; the
 helper reads that file, crosses it with the scalar diff and fails on missing,
-extra or inconsistent moves. `prepare` uploads `moves.json` with the patch and
+extra or inconsistent moves. Each move binds to its original Platform document
+or artifact source by name, image or UUID, digest, URL and hash; the digest type
+must match `track.yaml` and entitlement comes from that identity. `prepare`
+uploads `moves.json` with the patch and
 body, and `publish` runs the validator from the clean main checkout before it
 applies anything. The validator allows only the moved scalar lines and the
 generated comment in resource YAML, keeps manifests and exception records to
@@ -132,7 +135,9 @@ before pushing or editing a pull request for an existing branch it requires
 that status on the remote tip, created by `github-actions[bot]` from a
 `track.yml` run on `main` triggered by schedule or dispatch. Core merges with
 merge commits; if someone squash-merges or rebases a track pull request, delete
-`track/pins` before the next run so the branch is recreated.
+`track/pins` before the next run so the branch is recreated. If a push leaves
+`track/pins` without a valid status, delete `track/pins` and close the pull
+request before the next run.
 
 If a candidate asset is missing or has no hash or digest, the pin is reported
 and left alone rather than moved on an assumption.

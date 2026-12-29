@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,16 @@ TOOL = ROOT / "tools" / "track-bump.py"
 WORKFLOW = ROOT / ".github/workflows/track.yml"
 OLDD = "sha256:" + "a" * 64
 NEWD = "sha256:" + "b" * 64
+TRACK_YAML = """images:
+  - match: quay.io/test/foo
+    digest: index
+  - match: quay.io/centos-bootc/centos-bootc
+    digest: index
+  - match: quay.io/deskos/fedora-silverblue
+    digest: index
+  - match: registry.redhat.io/rhel10/rhel-bootc
+    digest: linux/amd64
+"""
 
 
 def load():
@@ -711,6 +722,7 @@ def write_repo_file(root: pathlib.Path, rel: str, text: str) -> None:
 
 
 def setup_public_repo(root: pathlib.Path, platform: str = "foo") -> pathlib.Path:
+    write_repo_file(root, "track.yaml", TRACK_YAML)
     write_repo_file(root, f"resources/platforms/{platform}.yaml", scalar_platform())
     write_repo_file(root, f"resources/platforms/manifests/{platform}.txt", "alpha\n")
     write_repo_file(root, f"tests/supply-chain/exceptions-{platform}.json", exception_record())
@@ -729,6 +741,7 @@ class Prepare(unittest.TestCase):
             root.mkdir()
             init_git_repo(root)
             image = "registry.redhat.io/rhel10/rhel-bootc:10.3"
+            write_repo_file(root, "track.yaml", TRACK_YAML)
             write_repo_file(
                 root,
                 "resources/platforms/rhel-10.yaml",
@@ -770,6 +783,7 @@ class Prepare(unittest.TestCase):
                 root, "resources/platforms/centos-stream-10.yaml",
                 scalar_platform(comment="# stream10 index, resolved 2026-12-27, version 10.", image=image, name="centos-stream-10"),
             )
+            write_repo_file(root, "track.yaml", TRACK_YAML)
             write_repo_file(root, "resources/platforms/manifests/centos-stream-10.txt", "alpha\n")
             write_repo_file(root, "tests/supply-chain/exceptions-foo.json", exception_record(image))
             write_repo_file(
@@ -989,6 +1003,7 @@ class Prepare(unittest.TestCase):
                 .replace("dash-111.zip", "dash-112.zip")
                 .replace("1" * 64, "2" * 64)
             )
+            write_repo_file(root, "track.yaml", TRACK_YAML)
             write_repo_file(root, "resources/platforms/foo.yaml", old)
             write_repo_file(root, "resources/platforms/manifests/foo.txt", "alpha\n")
             write_repo_file(root, "tests/supply-chain/exceptions-foo.json", exception_record())
@@ -1053,6 +1068,7 @@ class Prepare(unittest.TestCase):
 
 def repo_with_changes(root: pathlib.Path) -> pathlib.Path:
     init_git_repo(root)
+    write_repo_file(root, "track.yaml", TRACK_YAML)
     write_repo_file(root, "resources/platforms/foo.yaml", scalar_platform())
     write_repo_file(root, "resources/software/deskos.yaml", scalar_artifact())
     write_repo_file(root, "resources/platforms/manifests/foo.txt", "alpha\n")
@@ -1249,6 +1265,145 @@ class Validation(unittest.TestCase):
             (root / "untracked.txt").unlink()
 
 
+    def test_platform_identity_binds_original_document_and_track_rule(self) -> None:
+        fedora_old = (ROOT / "resources/platforms/fedora-45.yaml").read_text(encoding="utf-8")
+        doc = tool.platform_documents(fedora_old)[0]
+        fedora_new = fedora_old.replace(doc.digest, NEWD, 1).replace(
+            "# 45 index, resolved 2026-12-27, version 45.20261227.0.",
+            "# 45 index, resolved 2026-12-28, version 45.20261228.0.",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            write_repo_file(root, "track.yaml", (ROOT / "track.yaml").read_text(encoding="utf-8"))
+            write_repo_file(root, "resources/platforms/fedora-45.yaml", fedora_old)
+            write_repo_file(root, "tests/supply-chain/exceptions-fedora-45.json", exception_record(doc.image, doc.digest))
+            write_repo_file(
+                root,
+                ".github/matrices/image-publish.json",
+                json.dumps([{"token": "fedora-45", "exceptions": "tests/supply-chain/exceptions-fedora-45.json"}]),
+            )
+            changes = {
+                "resources/platforms/fedora-45.yaml": (fedora_old, fedora_new),
+                "tests/supply-chain/exceptions-fedora-45.json": (
+                    exception_record(doc.image, doc.digest), exception_record(doc.image, NEWD)
+                ),
+            }
+            good = platform_move("fedora-45", doc.image, doc.digest, NEWD, "index", False, "resources/platforms/fedora-45.yaml")
+            self.validate(root, [good], changes)
+            disguised = platform_move("rhel-10", doc.image, doc.digest, NEWD, "index", True, "resources/platforms/fedora-45.yaml")
+            with self.assertRaises(ValueError) as caught:
+                self.validate(root, [disguised], { "resources/platforms/fedora-45.yaml": (fedora_old, fedora_new) })
+            self.assertIn("original Platform document", str(caught.exception))
+            wrong_type = platform_move("fedora-45", doc.image, doc.digest, NEWD, "linux/amd64", False, "resources/platforms/fedora-45.yaml")
+            with self.assertRaises(ValueError) as caught:
+                self.validate(root, [wrong_type], changes)
+            self.assertIn("track.yaml", str(caught.exception))
+            wrong_entitled = platform_move("fedora-45", doc.image, doc.digest, NEWD, "index", True, "resources/platforms/fedora-45.yaml")
+            with self.assertRaises(ValueError) as caught:
+                self.validate(root, [wrong_entitled], changes)
+            self.assertIn("needs_entitled_confirmation", str(caught.exception))
+
+    def test_fedora_labelled_rhel_is_rejected_in_prepare(self) -> None:
+        fedora_old = (ROOT / "resources/platforms/fedora-45.yaml").read_text(encoding="utf-8")
+        doc = tool.platform_documents(fedora_old)[0]
+        fedora_new = fedora_old.replace(doc.digest, NEWD, 1).replace(
+            "# 45 index, resolved 2026-12-27, version 45.20261227.0.",
+            "# 45 index, resolved 2026-12-28, version 45.20261228.0.",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            init_git_repo(root)
+            write_repo_file(root, "track.yaml", (ROOT / "track.yaml").read_text(encoding="utf-8"))
+            write_repo_file(root, "resources/platforms/fedora-45.yaml", fedora_old)
+            write_repo_file(root, "tests/supply-chain/exceptions-fedora-45.json", exception_record(doc.image, doc.digest))
+            write_repo_file(
+                root,
+                ".github/matrices/image-publish.json",
+                json.dumps([{"token": "fedora-45", "exceptions": "tests/supply-chain/exceptions-fedora-45.json"}]),
+            )
+            commit_all(root)
+            write_repo_file(root, "resources/platforms/fedora-45.yaml", fedora_new)
+            moves = write_moves(pathlib.Path(tmp) / "moves.json", [
+                platform_move("rhel-10", doc.image, doc.digest, NEWD, "index", True, "resources/platforms/fedora-45.yaml")
+            ])
+
+            def runner(command, cwd=None):
+                raise AssertionError(f"disguised platform must not be planned: {command}")
+
+            before_exception = (root / "tests/supply-chain/exceptions-fedora-45.json").read_text(encoding="utf-8")
+            with self.assertRaises(ValueError) as caught:
+                tool.prepare(root, "bin/deskosctl", moves, runner=runner)
+            self.assertIn("original Platform document", str(caught.exception))
+            self.assertEqual(
+                (root / "tests/supply-chain/exceptions-fedora-45.json").read_text(encoding="utf-8"),
+                before_exception,
+            )
+
+    def test_artifact_identity_rejects_mixed_sources_and_checks_url(self) -> None:
+        fedora_old = (ROOT / "resources/platforms/fedora-45.yaml").read_text(encoding="utf-8")
+        sources = {source.name: source for source in tool.artifact_sources(fedora_old)}
+        dash = sources["dash-to-dock@micxgx.gmail.com"]
+        app = sources["appindicatorsupport@rgcjonas.gmail.com"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            write_repo_file(root, "track.yaml", (ROOT / "track.yaml").read_text(encoding="utf-8"))
+            write_repo_file(root, "resources/platforms/fedora-45.yaml", fedora_old)
+            write_repo_file(root, ".github/matrices/image-publish.json", "[]")
+            before = tool.load_moves(root, write_moves(pathlib.Path(tmp) / "moves.json", [artifact_move(
+                dash.name, "resources/platforms/fedora-45.yaml", dash.version, "112",
+                dash.url, dash.url + ".new", dash.sha256, "c" * 64,
+            )]))
+            self.assertEqual(before[0].name, dash.name)
+            wrong_url = artifact_move(
+                dash.name, "resources/platforms/fedora-45.yaml", dash.version, "112",
+                app.url, app.url + ".new", app.sha256, "c" * 64,
+            )
+            wrong_url["url"] = dash.url
+            with self.assertRaises(ValueError) as caught:
+                tool.load_moves(root, write_moves(pathlib.Path(tmp) / "bad-url.json", [wrong_url]))
+            self.assertIn("url does not match old_url", str(caught.exception))
+            mixed = artifact_move(
+                dash.name, "resources/platforms/fedora-45.yaml", dash.version, "112",
+                app.url, app.url + ".new", app.sha256, "c" * 64,
+            )
+            new_text = fedora_old.replace(dash.version, dash.version, 1)
+            moves_path = write_moves(pathlib.Path(tmp) / "mixed.json", [mixed])
+            with self.assertRaises(ValueError) as caught:
+                tool.validate_full_changes(
+                    root, tool.load_moves(root, moves_path),
+                    {"resources/platforms/fedora-45.yaml": (fedora_old, new_text)},
+                )
+            self.assertIn("original source", str(caught.exception))
+
+    def test_artifact_duplicate_versions_allow_second_pin_only(self) -> None:
+        first = scalar_artifact("51.0", "https://example.test/first.ttf", "1" * 64).replace("name: deskos", "name: first")
+        second = scalar_artifact("51.0", "https://example.test/second.ttf", "2" * 64).replace("name: deskos", "name: second")
+        old = first + "---\n" + second
+        new_second = scalar_artifact("52.0", "https://example.test/second-52.ttf", "3" * 64).replace(
+            "name: deskos", "name: second"
+        )
+        new = first + "---\n" + new_second
+        move = artifact_move(
+            "second", "resources/software/fonts.yaml", "51.0", "52.0",
+            "https://example.test/second.ttf", "https://example.test/second-52.ttf", "2" * 64, "3" * 64,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            write_repo_file(root, "track.yaml", TRACK_YAML)
+            write_repo_file(root, ".github/matrices/image-publish.json", "[]")
+            write_repo_file(root, "resources/software/fonts.yaml", old)
+            self.validate(root, [move], {"resources/software/fonts.yaml": (old, new)})
+            wrong_new = first.replace('version: "51.0"', 'version: "52.0"').replace(
+                "https://example.test/first.ttf", "https://example.test/second-52.ttf"
+            ).replace("1" * 64, "3" * 64) + "---\n" + second
+            with self.assertRaises(ValueError):
+                self.validate(root, [move], {"resources/software/fonts.yaml": (old, wrong_new)})
+
+
 class WorkflowPolicy(unittest.TestCase):
     def test_workflow_uses_moves_json_validator_status_and_schedule_opt_in(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -1263,6 +1418,12 @@ class WorkflowPolicy(unittest.TestCase):
         self.assertIn("vars.TRACK_PUBLISH == 'true'", text)
         self.assertGreaterEqual(text.count("vars.TRACK_PUBLISH == 'true'"), 2)
         self.assertIn("fetch-depth: 0", text)
+        self.assertRegex(text, r"dry_run:\n\s+description:.*?\n\s+type: boolean\n\s+default: true")
+        self.assertIn("actions: read", text)
+        self.assertIn("published status response", text)
+        docs = (ROOT / "docs/design/tracking.md").read_text(encoding="utf-8")
+        self.assertIn("close the pull", docs)
+        self.assertNotIn("/activity?ref=", text)
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "bash and jq required")
@@ -1295,6 +1456,7 @@ class PublishBranch(unittest.TestCase):
             "if [ \"$1\" = pr ] && [ \"$2\" = create ]; then echo \"CREATE $*\" >> \"$FAKE_LOG\"; exit 0; fi\n"
             "if [ \"$1\" = pr ] && [ \"$2\" = edit ]; then echo \"EDIT $3\" >> \"$FAKE_LOG\"; exit 0; fi\n"
             "if [ \"$1\" = api ] && [ \"$2\" = --method ] && [ \"$3\" = POST ]; then\n"
+            "  if [ \"${GH_TOKEN:-}\" != status-token ]; then echo \"POST used wrong token $GH_TOKEN\" >&2; exit 1; fi\n"
             "  endpoint=\"$4\"; shift 4; context=\"\"; target=\"\"; state=\"\"\n"
             "  while [ $# -gt 0 ]; do\n"
             "    if [ \"$1\" = -f ]; then pair=\"$2\"; shift 2; else shift; continue; fi\n"
@@ -1306,9 +1468,11 @@ class PublishBranch(unittest.TestCase):
             "  done\n"
             "  sha=\"${endpoint##*/}\"\n"
             "  echo \"STATUS $sha $state $context $target\" >> \"$FAKE_LOG\"\n"
+            "  printf '%s\\n' \"$FAKE_STATUS_RESPONSE\"\n"
             "  exit 0\n"
             "fi\n"
             "if [ \"$1\" = api ]; then\n"
+            "  if [ \"${GH_TOKEN:-}\" != status-token ]; then echo \"GET used wrong token $GH_TOKEN\" >&2; exit 1; fi\n"
             "  case \"$2\" in\n"
             "    *\"/commits/\"*) cat \"$FAKE_STATUSES\" ;;\n"
             "    *\"/actions/runs/\"*) cat \"$FAKE_RUN\" ;;\n"
@@ -1409,6 +1573,12 @@ class PublishBranch(unittest.TestCase):
             "FAKE_RUN": str(self.runinfo),
             "GH_TOKEN": "test-token",
             "STATUS_TOKEN": "status-token",
+            "FAKE_STATUS_RESPONSE": json.dumps({
+                "creator": {"login": "github-actions[bot]"},
+                "context": "deskos-track/published",
+                "state": "success",
+                "target_url": "https://github.com/deskosproject/deskos-core/actions/runs/12345",
+            }),
         })
         if extra_env:
             env.update(extra_env)
@@ -1551,6 +1721,35 @@ class PublishBranch(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("non-regular mode", result.stdout + result.stderr)
         self.assertFalse(self.remote_sha())
+
+    def test_status_post_response_must_match_expected_fields(self) -> None:
+        base = {
+            "creator": {"login": "github-actions[bot]"},
+            "context": "deskos-track/published",
+            "state": "success",
+            "target_url": "https://github.com/deskosproject/deskos-core/actions/runs/12345",
+        }
+        variants = [
+            ("creator", {**base, "creator": {"login": "human"}}),
+            ("context", {**base, "context": "other"}),
+            ("state", {**base, "state": "failure"}),
+            ("target_url", {**base, "target_url": "https://github.com/deskosproject/deskos-core/actions/runs/999"}),
+        ]
+        for field, response in variants:
+            with self.subTest(field=field):
+                subprocess.run(
+                    ["git", "-C", str(self.remote), "update-ref", "-d", "refs/heads/track/pins"],
+                    check=False,
+                )
+                self.log.unlink(missing_ok=True)
+                self.make_patch([platform_move()], self.default_changes())
+                result = self.run_publish(extra_env={"FAKE_STATUS_RESPONSE": json.dumps(response)})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("published status response", result.stdout + result.stderr)
+                if self.log.exists():
+                    log = self.log.read_text(encoding="utf-8")
+                    self.assertNotIn("CREATE", log)
+                    self.assertNotIn("EDIT", log)
 
     def test_missing_or_empty_artifact_file_is_rejected(self) -> None:
         self.make_patch([platform_move()], self.default_changes())

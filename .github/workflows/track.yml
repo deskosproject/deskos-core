@@ -11,7 +11,7 @@ on:
       dry_run:
         description: Run prepare and print the PR body without pushing or opening a pull request
         type: boolean
-        default: false
+        default: true
       replay_platform:
         description: Rebuild one platform manifest with its current pin in dry_run and fail if it differs
         type: string
@@ -145,6 +145,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
       statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -177,6 +178,10 @@ jobs:
           repo_name="${GITHUB_REPOSITORY#*/}"
           if [ -z "${GITHUB_RUN_ID:-}" ]; then
             echo "::error::GITHUB_RUN_ID is missing" >&2
+            exit 1
+          fi
+          if [ -z "${STATUS_TOKEN:-}" ]; then
+            echo "::error::STATUS_TOKEN is missing" >&2
             exit 1
           fi
           run_url="${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
@@ -379,7 +384,7 @@ jobs:
           remote_ref=""
           verify_published_tip() {
             local status_json status_record creator state target_url prefix run_id run_json run_record
-            if ! status_json="$(gh api "repos/$owner/$repo_name/commits/$remote_sha/statuses?per_page=100")"; then
+            if ! status_json="$(GH_TOKEN="$STATUS_TOKEN" gh api "repos/$owner/$repo_name/commits/$remote_sha/statuses?per_page=100")"; then
               echo "::error::cannot read track/pins statuses" >&2
               return 1
             fi
@@ -420,7 +425,7 @@ jobs:
               echo "::error::published status target_url has no run id" >&2
               return 1
             fi
-            if ! run_json="$(gh api "repos/$owner/$repo_name/actions/runs/$run_id")"; then
+            if ! run_json="$(GH_TOKEN="$STATUS_TOKEN" gh api "repos/$owner/$repo_name/actions/runs/$run_id")"; then
               echo "::error::cannot read the publishing workflow run" >&2
               return 1
             fi
@@ -500,18 +505,34 @@ jobs:
               exit 1
             fi
           fi
-          if [ -z "${STATUS_TOKEN:-}" ]; then
-            echo "::error::STATUS_TOKEN is missing" >&2
-            exit 1
-          fi
-          if ! GH_TOKEN="$STATUS_TOKEN" gh api --method POST "repos/$owner/$repo_name/statuses/$pushed_sha" \
+          if ! status_response="$(GH_TOKEN="$STATUS_TOKEN" gh api --method POST "repos/$owner/$repo_name/statuses/$pushed_sha" \
             -f state=success \
             -f context=deskos-track/published \
             -f description="Track bump published by track.yml" \
-            -f target_url="$run_url" >/dev/null; then
+            -f target_url="$run_url")"; then
             echo "::error::cannot record the published status on track/pins" >&2
             exit 1
           fi
+          if ! post_record="$(printf '%s' "$status_response" | jq -c '{creator: .creator.login, context: .context, state: .state, target_url: .target_url}')"; then
+            echo "::error::cannot parse the published status response" >&2
+            exit 1
+          fi
+          for field in creator context state target_url; do
+            if ! post_value="$(printf '%s' "$post_record" | jq -r --arg field "$field" '.[$field] // empty')"; then
+              echo "::error::cannot read published status response $field" >&2
+              exit 1
+            fi
+            case "$field" in
+              creator) expected="github-actions[bot]" ;;
+              context) expected="deskos-track/published" ;;
+              state) expected="success" ;;
+              target_url) expected="$run_url" ;;
+            esac
+            if [ "$post_value" != "$expected" ]; then
+              echo "::error::published status response $field is not $expected" >&2
+              exit 1
+            fi
+          done
           if [ -n "$pr_number" ]; then
             if ! gh pr edit "$pr_number" --body-file "$body"; then
               echo "::error::cannot update track pull request" >&2

@@ -102,6 +102,49 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
+// validateMovesOutPath rejects an output path that cannot be written before
+// Apply, or that names any input file.
+func validateMovesOutPath(path string, inputs []string) error {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("--moves-out %s: %w", path, err)
+	}
+	if info, err := os.Lstat(abs); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("--moves-out %s must be a regular file path", path)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("--moves-out %s: %w", path, err)
+	}
+	parent := filepath.Dir(abs)
+	info, err := os.Stat(parent)
+	if err != nil {
+		return fmt.Errorf("--moves-out directory %s: %w", parent, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("--moves-out parent %s is not a directory", parent)
+	}
+	outInfo, outErr := os.Stat(abs)
+	for _, input := range inputs {
+		if input == "" {
+			continue
+		}
+		inAbs, err := filepath.Abs(input)
+		if err != nil {
+			return fmt.Errorf("--moves-out input %s: %w", input, err)
+		}
+		if filepath.Clean(inAbs) == filepath.Clean(abs) {
+			return fmt.Errorf("--moves-out %s collides with input file %s", path, input)
+		}
+		if outErr == nil {
+			if inInfo, err := os.Stat(inAbs); err == nil && os.SameFile(outInfo, inInfo) {
+				return fmt.Errorf("--moves-out %s collides with input file %s", path, input)
+			}
+		}
+	}
+	return nil
+}
+
 // cmdTrack checks checksum-pinned artifacts and platform image digests against upstream.
 func cmdTrack(args []string, stdout io.Writer) error {
 	fs := newFlags("track")
@@ -132,6 +175,17 @@ func cmdTrack(args []string, stdout io.Writer) error {
 			rules, images = cfg.Rules, cfg.Images
 		} else if *write {
 			return usageError{"--write needs " + *rulesPath}
+		}
+	}
+	if *movesOut != "" {
+		inputs := []string{*rulesPath}
+		for _, root := range roots {
+			if info, statErr := os.Stat(root); statErr == nil && !info.IsDir() {
+				inputs = append(inputs, root)
+			}
+		}
+		if err := validateMovesOutPath(*movesOut, inputs); err != nil {
+			return err
 		}
 	}
 	results, err := track.Check(roots, track.Options{Fresh: *fresh, Token: token, Rules: rules, Images: images})
@@ -198,6 +252,20 @@ func cmdTrack(args []string, stdout io.Writer) error {
 				return errors.New("refusing to write while a pin check failed")
 			}
 		}
+		if *movesOut != "" {
+			inputs := []string{*rulesPath}
+			for _, root := range roots {
+				if info, statErr := os.Stat(root); statErr == nil && !info.IsDir() {
+					inputs = append(inputs, root)
+				}
+			}
+			for _, r := range results {
+				inputs = append(inputs, r.Pin.File)
+			}
+			if err := validateMovesOutPath(*movesOut, inputs); err != nil {
+				return err
+			}
+		}
 		moved, moves, err := track.ApplyWithMoves(results)
 		if err != nil {
 			return err
@@ -216,7 +284,7 @@ func cmdTrack(args []string, stdout io.Writer) error {
 				}
 			}
 			if err := track.WriteMoves(*movesOut, normalized); err != nil {
-				return err
+				return fmt.Errorf("pins were moved but writing moves JSON %s failed: %w", *movesOut, err)
 			}
 		}
 		fmt.Fprintf(stdout, "moved %d pin(s)\n", moved)
