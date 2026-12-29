@@ -1,10 +1,12 @@
 """The track bump helper updates manifests, exception digests and the PR body."""
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +19,16 @@ TOOL = ROOT / "tools" / "track-bump.py"
 WORKFLOW = ROOT / ".github/workflows/track.yml"
 OLDD = "sha256:" + "a" * 64
 NEWD = "sha256:" + "b" * 64
+TRACK_YAML = """images:
+  - match: quay.io/test/foo
+    digest: index
+  - match: quay.io/centos-bootc/centos-bootc
+    digest: index
+  - match: quay.io/deskos/fedora-silverblue
+    digest: index
+  - match: registry.redhat.io/rhel10/rhel-bootc
+    digest: linux/amd64
+"""
 
 
 def load():
@@ -28,6 +40,36 @@ def load():
 
 
 tool = load()
+
+
+_DESKOSCTL_BIN: str | None = None
+
+
+def deskosctl_bin() -> str:
+    global _DESKOSCTL_BIN
+    if _DESKOSCTL_BIN and pathlib.Path(_DESKOSCTL_BIN).is_file():
+        return _DESKOSCTL_BIN
+    go = shutil.which("go")
+    if not go:
+        raise unittest.SkipTest("go is required to build deskosctl for track tests")
+    temp = tempfile.mkdtemp(prefix="deskosctl-track-test-")
+    binary = pathlib.Path(temp) / "deskosctl"
+    result = subprocess.run(
+        [go, "build", "-o", str(binary), "./cmd/deskosctl"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        shutil.rmtree(temp, ignore_errors=True)
+        raise RuntimeError(result.stderr.strip() or "go build deskosctl failed")
+    atexit.register(shutil.rmtree, temp, True)
+    _DESKOSCTL_BIN = str(binary)
+    return _DESKOSCTL_BIN
+
+
+def repo_pins():
+    return tool.list_pins(deskosctl_bin(), ROOT)
 
 
 def completed(returncode: int = 0, stdout: str = "", stderr: str = ""):
@@ -220,15 +262,15 @@ RUN --mount=type=tmpfs,target=/var/lib/rhsm \\
 """
 
 
-def publish_script() -> str:
+def workflow_step_script(name: str) -> str:
     lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
     start = None
     for index, line in enumerate(lines):
-        if "name: Apply the patch and update the bot branch and pull request" in line:
+        if f"name: {name}" in line:
             start = index
             break
     if start is None:
-        raise AssertionError("publish step not found")
+        raise AssertionError(f"workflow step not found: {name}")
     cursor = start
     while not lines[cursor].strip().startswith("run: |"):
         cursor += 1
@@ -243,6 +285,10 @@ def publish_script() -> str:
         out.append(line[content_indent:] if len(line) >= content_indent else "")
         cursor += 1
     return "\n".join(out) + "\n"
+
+
+def publish_script() -> str:
+    return workflow_step_script("Apply the patch and update the bot branch and pull request")
 
 
 class ContainerfileParsing(unittest.TestCase):
@@ -711,6 +757,7 @@ def write_repo_file(root: pathlib.Path, rel: str, text: str) -> None:
 
 
 def setup_public_repo(root: pathlib.Path, platform: str = "foo") -> pathlib.Path:
+    write_repo_file(root, "track.yaml", TRACK_YAML)
     write_repo_file(root, f"resources/platforms/{platform}.yaml", scalar_platform())
     write_repo_file(root, f"resources/platforms/manifests/{platform}.txt", "alpha\n")
     write_repo_file(root, f"tests/supply-chain/exceptions-{platform}.json", exception_record())
@@ -729,6 +776,7 @@ class Prepare(unittest.TestCase):
             root.mkdir()
             init_git_repo(root)
             image = "registry.redhat.io/rhel10/rhel-bootc:10.3"
+            write_repo_file(root, "track.yaml", TRACK_YAML)
             write_repo_file(
                 root,
                 "resources/platforms/rhel-10.yaml",
@@ -750,7 +798,7 @@ class Prepare(unittest.TestCase):
                 raise AssertionError(f"RHEL must not be planned or rendered: {command}")
 
             output = pathlib.Path(tmp) / "body.md"
-            changes, diffs, body = tool.prepare(root, "bin/deskosctl", moves, output, runner)
+            changes, diffs, body = tool.prepare(root, deskosctl_bin(), moves, output, runner)
             body_text = output.read_text(encoding="utf-8")
         self.assertEqual(len(changes), 1)
         self.assertTrue(changes[0].needs_entitled)
@@ -770,6 +818,7 @@ class Prepare(unittest.TestCase):
                 root, "resources/platforms/centos-stream-10.yaml",
                 scalar_platform(comment="# stream10 index, resolved 2026-12-27, version 10.", image=image, name="centos-stream-10"),
             )
+            write_repo_file(root, "track.yaml", TRACK_YAML)
             write_repo_file(root, "resources/platforms/manifests/centos-stream-10.txt", "alpha\n")
             write_repo_file(root, "tests/supply-chain/exceptions-foo.json", exception_record(image))
             write_repo_file(
@@ -834,7 +883,7 @@ class Prepare(unittest.TestCase):
                 raise AssertionError(command)
 
             output = pathlib.Path(tmp) / "body.md"
-            changes, diffs, _ = tool.prepare(root, "bin/deskosctl", moves, output, runner)
+            changes, diffs, _ = tool.prepare(root, deskosctl_bin(), moves, output, runner)
             body_text = output.read_text(encoding="utf-8")
             manifest_after = (root / "resources/platforms/manifests/centos-stream-10.txt").read_text(encoding="utf-8")
             record_after = (root / "tests/supply-chain/exceptions-foo.json").read_text(encoding="utf-8")
@@ -864,7 +913,7 @@ class Prepare(unittest.TestCase):
                 raise AssertionError(command)
 
             with self.assertRaises(ValueError):
-                tool.prepare(root, "bin/deskosctl", moves, runner=runner)
+                tool.prepare(root, deskosctl_bin(), moves, runner=runner)
             manifest_after = (root / "resources/platforms/manifests/foo.txt").read_text(encoding="utf-8")
         self.assertEqual(manifest_after, "alpha\n")
 
@@ -904,7 +953,7 @@ class Prepare(unittest.TestCase):
                 raise AssertionError(command)
 
             with self.assertRaises(ValueError):
-                tool.prepare(root, "bin/deskosctl", moves, runner=runner)
+                tool.prepare(root, deskosctl_bin(), moves, runner=runner)
             manifest_after = (root / "resources/platforms/manifests/foo.txt").read_text(encoding="utf-8")
         self.assertEqual(manifest_after, "alpha\n")
 
@@ -953,7 +1002,7 @@ class Prepare(unittest.TestCase):
                 raise AssertionError(command)
 
             output = pathlib.Path(base) / "body with spaces.md"
-            changes, diffs, body = tool.prepare(root, "bin/deskosctl", moves, output, runner)
+            changes, diffs, body = tool.prepare(root, deskosctl_bin(), moves, output, runner)
             record_after = (root / "tests/supply-chain/exceptions-foo.json").read_text(encoding="utf-8")
             platform_after = (root / "resources/platforms/foo.yaml").read_text(encoding="utf-8")
         self.assertEqual(len(changes), 1)
@@ -989,6 +1038,7 @@ class Prepare(unittest.TestCase):
                 .replace("dash-111.zip", "dash-112.zip")
                 .replace("1" * 64, "2" * 64)
             )
+            write_repo_file(root, "track.yaml", TRACK_YAML)
             write_repo_file(root, "resources/platforms/foo.yaml", old)
             write_repo_file(root, "resources/platforms/manifests/foo.txt", "alpha\n")
             write_repo_file(root, "tests/supply-chain/exceptions-foo.json", exception_record())
@@ -1017,7 +1067,7 @@ class Prepare(unittest.TestCase):
                 raise AssertionError(f"extension-only bump must not plan or build: {command}")
 
             output = pathlib.Path(tmp) / "body.md"
-            changes, diffs, body = tool.prepare(root, "bin/deskosctl", moves, output, runner)
+            changes, diffs, body = tool.prepare(root, deskosctl_bin(), moves, output, runner)
             body_text = output.read_text(encoding="utf-8")
             manifest_after = (root / "resources/platforms/manifests/foo.txt").read_text(encoding="utf-8")
             record_after = (root / "tests/supply-chain/exceptions-foo.json").read_text(encoding="utf-8")
@@ -1038,21 +1088,22 @@ class Prepare(unittest.TestCase):
             commit_all(root)
             write_repo_file(root, "resources/platforms/foo.yaml", scalar_platform(NEWD))
             with self.assertRaises(ValueError):
-                tool.prepare(root, "bin/deskosctl", pathlib.Path(tmp) / "absent.json")
+                tool.prepare(root, deskosctl_bin(), pathlib.Path(tmp) / "absent.json")
             for bad_move in (
                 platform_move(new="sha256:" + "d" * 64),
                 platform_move(image="quay.io/other/foo:1"),
             ):
                 moves = write_moves(pathlib.Path(tmp) / "moves.json", [bad_move])
                 with self.assertRaises(ValueError):
-                    tool.prepare(root, "bin/deskosctl", moves, runner=lambda command, cwd=None: (_ for _ in ()).throw(AssertionError(command)))
+                    tool.prepare(root, deskosctl_bin(), moves, runner=lambda command, cwd=None: (_ for _ in ()).throw(AssertionError(command)))
             empty = write_moves(pathlib.Path(tmp) / "empty-moves.json", [])
             with self.assertRaises(ValueError):
-                tool.prepare(root, "bin/deskosctl", empty)
+                tool.prepare(root, deskosctl_bin(), empty)
 
 
 def repo_with_changes(root: pathlib.Path) -> pathlib.Path:
     init_git_repo(root)
+    write_repo_file(root, "track.yaml", TRACK_YAML)
     write_repo_file(root, "resources/platforms/foo.yaml", scalar_platform())
     write_repo_file(root, "resources/software/deskos.yaml", scalar_artifact())
     write_repo_file(root, "resources/platforms/manifests/foo.txt", "alpha\n")
@@ -1073,7 +1124,9 @@ def repo_with_changes(root: pathlib.Path) -> pathlib.Path:
 class Validation(unittest.TestCase):
     def validate(self, root: pathlib.Path, moves: list[dict], changes: dict[str, tuple[str, str]]) -> None:
         moves_path = write_moves(root.parent / "moves.json", moves)
-        tool.validate_full_changes(root, tool.load_moves(root, moves_path), changes)
+        tool.validate_full_changes(
+            root, tool.load_moves(root, moves_path), changes, deskosctl=deskosctl_bin()
+        )
 
     def base_changes(self, moves: list[dict], **extra: tuple[str, str]) -> dict[str, tuple[str, str]]:
         changes: dict[str, tuple[str, str]] = {}
@@ -1114,6 +1167,7 @@ class Validation(unittest.TestCase):
             image = "quay.io/test/foo:45"
             moves = [platform_move("foo", image)]
             changes = self.base_changes(moves)
+            write_repo_file(root, "resources/platforms/foo.yaml", scalar_platform(image=image))
             changes["resources/platforms/foo.yaml"] = (
                 scalar_platform(image=image),
                 scalar_platform(NEWD, "# 45 index, resolved 2026-12-28, version 45 (stable).", image=image),
@@ -1188,7 +1242,92 @@ class Validation(unittest.TestCase):
                 "https://example.test/dash-111.zip", "https://example.test/dash-112.zip",
                 "1" * 64, "2" * 64,
             )
+            write_repo_file(root, "resources/platforms/foo.yaml", old)
             self.validate(root, [move], {"resources/platforms/foo.yaml": (old, new)})
+
+    def test_trailing_comment_new_url_is_rejected_by_decoded_value(self) -> None:
+        old = scalar_artifact("0.27.0", "https://example.test/tool", "1" * 64)
+        move = artifact_move(
+            "deskos", "resources/software/deskos.yaml", "0.27.0", "0.28.0",
+            "https://example.test/tool", "https://example.test/tool-new # note",
+            "1" * 64, "2" * 64,
+        )
+        new = scalar_artifact("0.28.0", "https://example.test/tool-new # note", "2" * 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            write_repo_file(root, "track.yaml", TRACK_YAML)
+            write_repo_file(root, ".github/matrices/image-publish.json", "[]")
+            write_repo_file(root, "resources/software/deskos.yaml", old)
+            with self.assertRaises(ValueError) as caught:
+                self.validate(root, [move], {"resources/software/deskos.yaml": (old, new)})
+            self.assertIn("candidate artifact", str(caught.exception))
+
+    def test_url_scalar_line_must_preserve_text_outside_value(self) -> None:
+        cases = [
+            (
+                "add comment",
+                scalar_artifact("0.27.0", "https://example.test/tool", "1" * 64),
+                scalar_artifact("0.28.0", "https://example.test/tool-new # added", "2" * 64),
+            ),
+            (
+                "remove comment",
+                scalar_artifact("0.27.0", "https://example.test/tool", "1" * 64).replace(
+                    "url: https://example.test/tool", "url: https://example.test/tool  # keep"
+                ),
+                scalar_artifact("0.28.0", "https://example.test/tool-new", "2" * 64),
+            ),
+        ]
+        move = artifact_move(
+            "deskos", "resources/software/deskos.yaml", "0.27.0", "0.28.0",
+            "https://example.test/tool", "https://example.test/tool-new",
+            "1" * 64, "2" * 64,
+        )
+        for name, old, new in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp) / "repo"
+                root.mkdir()
+                write_repo_file(root, "track.yaml", TRACK_YAML)
+                write_repo_file(root, ".github/matrices/image-publish.json", "[]")
+                write_repo_file(root, "resources/software/deskos.yaml", old)
+                with self.assertRaises(ValueError) as caught:
+                    self.validate(root, [move], {"resources/software/deskos.yaml": (old, new)})
+                self.assertIn("changed text outside its scalar value", str(caught.exception))
+
+    def test_quoted_uuid_and_alternate_content_bind_through_go(self) -> None:
+        fedora_old = (ROOT / "resources/platforms/fedora-45.yaml").read_text(encoding="utf-8")
+        pins = repo_pins()
+        app = next(
+            pin for pin in pins
+            if pin.file == "resources/platforms/fedora-45.yaml"
+            and pin.kind == "artifact"
+            and pin.name == "appindicatorsupport@rgcjonas.gmail.com"
+        )
+        quoted_old = fedora_old.replace(
+            "        uuid: appindicatorsupport@rgcjonas.gmail.com",
+            '        "uuid": "appindicatorsupport@rgcjonas.gmail.com"',
+        )
+        self.assertNotEqual(quoted_old, fedora_old)
+        new_url = app.url.replace("v66", "v67")
+        new_sha = "d" * 64
+        new_text = quoted_old.replace(app.url, new_url).replace(app.sha256, new_sha).replace(
+            '          version: "66"', '          version: "67"'
+        )
+        move = artifact_move(app.name, "resources/platforms/fedora-45.yaml", app.version, "67", app.url, new_url, app.sha256, new_sha)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            write_repo_file(root, "track.yaml", (ROOT / "track.yaml").read_text(encoding="utf-8"))
+            write_repo_file(root, ".github/matrices/image-publish.json", "[]")
+            write_repo_file(root, "resources/platforms/fedora-45.yaml", quoted_old)
+            self.validate(root, [move], {"resources/platforms/fedora-45.yaml": (quoted_old, new_text)})
+            fallback = artifact_move(
+                "appindicator", "resources/platforms/fedora-45.yaml", app.version, "67",
+                app.url, new_url, app.sha256, new_sha,
+            )
+            with self.assertRaises(ValueError) as caught:
+                self.validate(root, [fallback], {"resources/platforms/fedora-45.yaml": (quoted_old, new_text)})
+            self.assertIn("original source", str(caught.exception))
 
     def test_patch_validation_rejects_additions_modes_and_unrelated_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1212,7 +1351,7 @@ class Validation(unittest.TestCase):
             produce(apply_platform)
             changes = tool.load_patch_changes(root, patch)
             moves_path = write_moves(pathlib.Path(tmp) / "moves.json", moves)
-            tool.validate_full_changes(root, tool.load_moves(root, moves_path), changes)
+            tool.validate_full_changes(root, tool.load_moves(root, moves_path), changes, deskosctl=deskosctl_bin())
 
             produce(lambda: write_repo_file(root, "resources/platforms/manifests/new.txt", "x\n"))
             with self.assertRaises(ValueError):
@@ -1235,18 +1374,167 @@ class Validation(unittest.TestCase):
             produce(lambda: write_repo_file(root, "README.md", "changed\n"))
             changes = tool.load_patch_changes(root, patch)
             with self.assertRaises(ValueError):
-                tool.validate_full_changes(root, tool.load_moves(root, moves_path), changes)
+                tool.validate_full_changes(root, tool.load_moves(root, moves_path), changes, deskosctl=deskosctl_bin())
 
             produce(lambda: write_repo_file(root, "resources/workstations/deskos-core-foo.yaml", "changed\n"))
             changes = tool.load_patch_changes(root, patch)
             with self.assertRaises(ValueError):
-                tool.validate_full_changes(root, tool.load_moves(root, moves_path), changes)
+                tool.validate_full_changes(root, tool.load_moves(root, moves_path), changes, deskosctl=deskosctl_bin())
 
             produce(apply_platform)
             (root / "untracked.txt").write_text("x\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 tool.load_patch_changes(root, patch)
             (root / "untracked.txt").unlink()
+
+
+    def test_platform_identity_binds_original_document_and_track_rule(self) -> None:
+        fedora_old = (ROOT / "resources/platforms/fedora-45.yaml").read_text(encoding="utf-8")
+        doc = next(
+            pin for pin in repo_pins()
+            if pin.file == "resources/platforms/fedora-45.yaml" and pin.kind == "platform"
+        )
+        fedora_new = fedora_old.replace(doc.digest, NEWD, 1).replace(
+            "# 45 index, resolved 2026-12-27, version 45.20261227.0.",
+            "# 45 index, resolved 2026-12-28, version 45.20261228.0.",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            write_repo_file(root, "track.yaml", (ROOT / "track.yaml").read_text(encoding="utf-8"))
+            write_repo_file(root, "resources/platforms/fedora-45.yaml", fedora_old)
+            write_repo_file(root, "tests/supply-chain/exceptions-fedora-45.json", exception_record(doc.image, doc.digest))
+            write_repo_file(
+                root,
+                ".github/matrices/image-publish.json",
+                json.dumps([{"token": "fedora-45", "exceptions": "tests/supply-chain/exceptions-fedora-45.json"}]),
+            )
+            changes = {
+                "resources/platforms/fedora-45.yaml": (fedora_old, fedora_new),
+                "tests/supply-chain/exceptions-fedora-45.json": (
+                    exception_record(doc.image, doc.digest), exception_record(doc.image, NEWD)
+                ),
+            }
+            good = platform_move("fedora-45", doc.image, doc.digest, NEWD, "index", False, "resources/platforms/fedora-45.yaml")
+            self.validate(root, [good], changes)
+            disguised = platform_move("rhel-10", doc.image, doc.digest, NEWD, "index", True, "resources/platforms/fedora-45.yaml")
+            with self.assertRaises(ValueError) as caught:
+                self.validate(root, [disguised], { "resources/platforms/fedora-45.yaml": (fedora_old, fedora_new) })
+            self.assertIn("original Platform pin", str(caught.exception))
+            wrong_type = platform_move("fedora-45", doc.image, doc.digest, NEWD, "linux/amd64", False, "resources/platforms/fedora-45.yaml")
+            with self.assertRaises(ValueError) as caught:
+                self.validate(root, [wrong_type], changes)
+            self.assertIn("track.yaml", str(caught.exception))
+            wrong_entitled = platform_move("fedora-45", doc.image, doc.digest, NEWD, "index", True, "resources/platforms/fedora-45.yaml")
+            with self.assertRaises(ValueError) as caught:
+                self.validate(root, [wrong_entitled], changes)
+            self.assertIn("needs_entitled_confirmation", str(caught.exception))
+
+    def test_fedora_labelled_rhel_is_rejected_in_prepare(self) -> None:
+        fedora_old = (ROOT / "resources/platforms/fedora-45.yaml").read_text(encoding="utf-8")
+        doc = next(
+            pin for pin in repo_pins()
+            if pin.file == "resources/platforms/fedora-45.yaml" and pin.kind == "platform"
+        )
+        fedora_new = fedora_old.replace(doc.digest, NEWD, 1).replace(
+            "# 45 index, resolved 2026-12-27, version 45.20261227.0.",
+            "# 45 index, resolved 2026-12-28, version 45.20261228.0.",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            init_git_repo(root)
+            write_repo_file(root, "track.yaml", (ROOT / "track.yaml").read_text(encoding="utf-8"))
+            write_repo_file(root, "resources/platforms/fedora-45.yaml", fedora_old)
+            write_repo_file(root, "tests/supply-chain/exceptions-fedora-45.json", exception_record(doc.image, doc.digest))
+            write_repo_file(
+                root,
+                ".github/matrices/image-publish.json",
+                json.dumps([{"token": "fedora-45", "exceptions": "tests/supply-chain/exceptions-fedora-45.json"}]),
+            )
+            commit_all(root)
+            write_repo_file(root, "resources/platforms/fedora-45.yaml", fedora_new)
+            moves = write_moves(pathlib.Path(tmp) / "moves.json", [
+                platform_move("rhel-10", doc.image, doc.digest, NEWD, "index", True, "resources/platforms/fedora-45.yaml")
+            ])
+
+            def runner(command, cwd=None):
+                raise AssertionError(f"disguised platform must not be planned: {command}")
+
+            before_exception = (root / "tests/supply-chain/exceptions-fedora-45.json").read_text(encoding="utf-8")
+            with self.assertRaises(ValueError) as caught:
+                tool.prepare(root, deskosctl_bin(), moves, runner=runner)
+            self.assertIn("original Platform pin", str(caught.exception))
+            self.assertEqual(
+                (root / "tests/supply-chain/exceptions-fedora-45.json").read_text(encoding="utf-8"),
+                before_exception,
+            )
+
+    def test_artifact_identity_rejects_mixed_sources_and_checks_url(self) -> None:
+        fedora_old = (ROOT / "resources/platforms/fedora-45.yaml").read_text(encoding="utf-8")
+        sources = {
+            pin.name: pin for pin in repo_pins()
+            if pin.file == "resources/platforms/fedora-45.yaml" and pin.kind == "artifact"
+        }
+        dash = sources["dash-to-dock@micxgx.gmail.com"]
+        app = sources["appindicatorsupport@rgcjonas.gmail.com"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            write_repo_file(root, "track.yaml", (ROOT / "track.yaml").read_text(encoding="utf-8"))
+            write_repo_file(root, "resources/platforms/fedora-45.yaml", fedora_old)
+            write_repo_file(root, ".github/matrices/image-publish.json", "[]")
+            before = tool.load_moves(root, write_moves(pathlib.Path(tmp) / "moves.json", [artifact_move(
+                dash.name, "resources/platforms/fedora-45.yaml", dash.version, "112",
+                dash.url, dash.url + ".new", dash.sha256, "c" * 64,
+            )]))
+            self.assertEqual(before[0].name, dash.name)
+            wrong_url = artifact_move(
+                dash.name, "resources/platforms/fedora-45.yaml", dash.version, "112",
+                app.url, app.url + ".new", app.sha256, "c" * 64,
+            )
+            wrong_url["url"] = dash.url
+            with self.assertRaises(ValueError) as caught:
+                tool.load_moves(root, write_moves(pathlib.Path(tmp) / "bad-url.json", [wrong_url]))
+            self.assertIn("url does not match old_url", str(caught.exception))
+            mixed = artifact_move(
+                dash.name, "resources/platforms/fedora-45.yaml", dash.version, "112",
+                app.url, app.url + ".new", app.sha256, "c" * 64,
+            )
+            new_text = fedora_old.replace(dash.version, dash.version, 1)
+            moves_path = write_moves(pathlib.Path(tmp) / "mixed.json", [mixed])
+            with self.assertRaises(ValueError) as caught:
+                tool.validate_full_changes(
+                    root, tool.load_moves(root, moves_path),
+                    {"resources/platforms/fedora-45.yaml": (fedora_old, new_text)},
+                    deskosctl=deskosctl_bin(),
+                )
+            self.assertIn("original source", str(caught.exception))
+
+    def test_artifact_duplicate_versions_allow_second_pin_only(self) -> None:
+        first = scalar_artifact("51.0", "https://example.test/first.ttf", "1" * 64).replace("name: deskos", "name: first")
+        second = scalar_artifact("51.0", "https://example.test/second.ttf", "2" * 64).replace("name: deskos", "name: second")
+        old = first + "---\n" + second
+        new_second = scalar_artifact("52.0", "https://example.test/second-52.ttf", "3" * 64).replace(
+            "name: deskos", "name: second"
+        )
+        new = first + "---\n" + new_second
+        move = artifact_move(
+            "second", "resources/software/fonts.yaml", "51.0", "52.0",
+            "https://example.test/second.ttf", "https://example.test/second-52.ttf", "2" * 64, "3" * 64,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            write_repo_file(root, "track.yaml", TRACK_YAML)
+            write_repo_file(root, ".github/matrices/image-publish.json", "[]")
+            write_repo_file(root, "resources/software/fonts.yaml", old)
+            self.validate(root, [move], {"resources/software/fonts.yaml": (old, new)})
+            wrong_new = first.replace('version: "51.0"', 'version: "52.0"').replace(
+                "https://example.test/first.ttf", "https://example.test/second-52.ttf"
+            ).replace("1" * 64, "3" * 64) + "---\n" + second
+            with self.assertRaises(ValueError):
+                self.validate(root, [move], {"resources/software/fonts.yaml": (old, wrong_new)})
 
 
 class WorkflowPolicy(unittest.TestCase):
@@ -1263,6 +1551,69 @@ class WorkflowPolicy(unittest.TestCase):
         self.assertIn("vars.TRACK_PUBLISH == 'true'", text)
         self.assertGreaterEqual(text.count("vars.TRACK_PUBLISH == 'true'"), 2)
         self.assertIn("fetch-depth: 0", text)
+        self.assertRegex(text, r"dry_run:\n\s+description:.*?\n\s+type: boolean\n\s+default: true")
+        self.assertIn("actions: read", text)
+        self.assertIn("published status response", text)
+        self.assertIn("Build deskosctl from main", text)
+        self.assertIn("--deskosctl \"$deskosctl\"", text)
+        self.assertIn("moves JSON already exists", text)
+        self.assertIn('-L "$RUNNER_TEMP/track-artifact/moves.json"', text)
+        docs = (ROOT / "docs/design/tracking.md").read_text(encoding="utf-8")
+        self.assertIn("close the pull", docs)
+        self.assertNotIn("/activity?ref=", text)
+
+
+class DryRunEvidence(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bash"), "bash required")
+    def test_dry_run_prints_patch_stat_and_touched_exception_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            root.mkdir()
+            init_git_repo(root)
+            write_repo_file(root, "resources/platforms/foo.yaml", scalar_platform())
+            write_repo_file(root, "tests/supply-chain/exceptions-foo.json", exception_record())
+            write_repo_file(root, "tests/supply-chain/exceptions-other.json", exception_record())
+            commit_all(root)
+            write_repo_file(root, "resources/platforms/foo.yaml", scalar_platform(NEWD))
+            write_repo_file(root, "tests/supply-chain/exceptions-foo.json", exception_record(digest=NEWD))
+            artifact = pathlib.Path(tmp) / "track-artifact"
+            artifact.mkdir()
+            (artifact / "body.md").write_text("body\n", encoding="utf-8")
+            output = pathlib.Path(tmp) / "github-output.txt"
+            env = dict(os.environ)
+            env.update({
+                "RUNNER_TEMP": tmp,
+                "GITHUB_OUTPUT": str(output),
+                "DRY_RUN": "true",
+            })
+            result = subprocess.run(
+                ["bash", "-c", workflow_step_script("Build the patch and verify changed paths")],
+                cwd=root,
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("track patch stat:", result.stdout)
+            self.assertIn("resources/platforms/foo.yaml", result.stdout)
+            self.assertIn("track exception record changes:", result.stdout)
+            self.assertIn("tests/supply-chain/exceptions-foo.json", result.stdout)
+            self.assertIn(f"-    \"digest\": \"{OLDD}\"", result.stdout)
+            self.assertIn(f"+    \"digest\": \"{NEWD}\"", result.stdout)
+            self.assertNotIn("exceptions-other.json", result.stdout)
+            self.assertIn("changed=true", output.read_text(encoding="utf-8"))
+            env["DRY_RUN"] = "false"
+            output.unlink()
+            result = subprocess.run(
+                ["bash", "-c", workflow_step_script("Build the patch and verify changed paths")],
+                cwd=root,
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("track patch stat:", result.stdout)
+            self.assertNotIn("track exception record changes:", result.stdout)
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "bash and jq required")
@@ -1295,6 +1646,7 @@ class PublishBranch(unittest.TestCase):
             "if [ \"$1\" = pr ] && [ \"$2\" = create ]; then echo \"CREATE $*\" >> \"$FAKE_LOG\"; exit 0; fi\n"
             "if [ \"$1\" = pr ] && [ \"$2\" = edit ]; then echo \"EDIT $3\" >> \"$FAKE_LOG\"; exit 0; fi\n"
             "if [ \"$1\" = api ] && [ \"$2\" = --method ] && [ \"$3\" = POST ]; then\n"
+            "  if [ \"${GH_TOKEN:-}\" != status-token ]; then echo \"POST used wrong token $GH_TOKEN\" >&2; exit 1; fi\n"
             "  endpoint=\"$4\"; shift 4; context=\"\"; target=\"\"; state=\"\"\n"
             "  while [ $# -gt 0 ]; do\n"
             "    if [ \"$1\" = -f ]; then pair=\"$2\"; shift 2; else shift; continue; fi\n"
@@ -1306,9 +1658,11 @@ class PublishBranch(unittest.TestCase):
             "  done\n"
             "  sha=\"${endpoint##*/}\"\n"
             "  echo \"STATUS $sha $state $context $target\" >> \"$FAKE_LOG\"\n"
+            "  printf '%s\\n' \"$FAKE_STATUS_RESPONSE\"\n"
             "  exit 0\n"
             "fi\n"
             "if [ \"$1\" = api ]; then\n"
+            "  if [ \"${GH_TOKEN:-}\" != status-token ]; then echo \"GET used wrong token $GH_TOKEN\" >&2; exit 1; fi\n"
             "  case \"$2\" in\n"
             "    *\"/commits/\"*) cat \"$FAKE_STATUSES\" ;;\n"
             "    *\"/actions/runs/\"*) cat \"$FAKE_RUN\" ;;\n"
@@ -1332,6 +1686,7 @@ class PublishBranch(unittest.TestCase):
         self.git("branch", "-M", "main")
         self.git("push", "-q", "origin", "main")
         subprocess.run(["git", "-C", str(self.remote), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+        self.deskosctl = deskosctl_bin()
         self.artifact = self.root / "track-artifact"
         self.artifact.mkdir()
         self.body = self.artifact / "body.md"
@@ -1409,6 +1764,13 @@ class PublishBranch(unittest.TestCase):
             "FAKE_RUN": str(self.runinfo),
             "GH_TOKEN": "test-token",
             "STATUS_TOKEN": "status-token",
+            "DESKOSCTL": self.deskosctl,
+            "FAKE_STATUS_RESPONSE": json.dumps({
+                "creator": {"login": "github-actions[bot]"},
+                "context": "deskos-track/published",
+                "state": "success",
+                "target_url": "https://github.com/deskosproject/deskos-core/actions/runs/12345",
+            }),
         })
         if extra_env:
             env.update(extra_env)
@@ -1551,6 +1913,35 @@ class PublishBranch(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("non-regular mode", result.stdout + result.stderr)
         self.assertFalse(self.remote_sha())
+
+    def test_status_post_response_must_match_expected_fields(self) -> None:
+        base = {
+            "creator": {"login": "github-actions[bot]"},
+            "context": "deskos-track/published",
+            "state": "success",
+            "target_url": "https://github.com/deskosproject/deskos-core/actions/runs/12345",
+        }
+        variants = [
+            ("creator", {**base, "creator": {"login": "human"}}),
+            ("context", {**base, "context": "other"}),
+            ("state", {**base, "state": "failure"}),
+            ("target_url", {**base, "target_url": "https://github.com/deskosproject/deskos-core/actions/runs/999"}),
+        ]
+        for field, response in variants:
+            with self.subTest(field=field):
+                subprocess.run(
+                    ["git", "-C", str(self.remote), "update-ref", "-d", "refs/heads/track/pins"],
+                    check=False,
+                )
+                self.log.unlink(missing_ok=True)
+                self.make_patch([platform_move()], self.default_changes())
+                result = self.run_publish(extra_env={"FAKE_STATUS_RESPONSE": json.dumps(response)})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("published status response", result.stdout + result.stderr)
+                if self.log.exists():
+                    log = self.log.read_text(encoding="utf-8")
+                    self.assertNotIn("CREATE", log)
+                    self.assertNotIn("EDIT", log)
 
     def test_missing_or_empty_artifact_file_is_rejected(self) -> None:
         self.make_patch([platform_move()], self.default_changes())

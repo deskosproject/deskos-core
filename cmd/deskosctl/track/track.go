@@ -46,17 +46,114 @@ const (
 
 // Pin is one checksum-pinned upstream artifact or Platform image pin.
 type Pin struct {
-	File    string
-	Kind    PinKind
-	Name    string
-	Version string
-	URL     string
-	SHA256  string
-	Image   string
-	Tag     string
-	Digest  string
+	File         string
+	Kind         PinKind
+	Name         string
+	Document     int
+	DocumentKind string
+	DocumentName string
+	Version      string
+	URL          string
+	SHA256       string
+	Image        string
+	Tag          string
+	Digest       string
 
 	version, source, digest, imageScalar scalar
+}
+
+// PinLines records the source line of each decoded scalar of a pin.
+type PinLines struct {
+	Image   int `json:"image,omitempty"`
+	Digest  int `json:"digest,omitempty"`
+	Version int `json:"version,omitempty"`
+	URL     int `json:"url,omitempty"`
+	SHA256  int `json:"sha256,omitempty"`
+}
+
+// PinRecord is the machine-readable view of one pin returned by Find.
+type PinRecord struct {
+	File         string   `json:"file"`
+	Kind         string   `json:"kind"`
+	Name         string   `json:"name"`
+	Document     int      `json:"document"`
+	DocumentKind string   `json:"document_kind"`
+	DocumentName string   `json:"document_name"`
+	Image        string   `json:"image,omitempty"`
+	URL          string   `json:"url,omitempty"`
+	Digest       string   `json:"digest,omitempty"`
+	Version      string   `json:"version,omitempty"`
+	SHA256       string   `json:"sha256,omitempty"`
+	DigestType   string   `json:"digest_type,omitempty"`
+	Entitled     bool     `json:"entitled"`
+	Lines        PinLines `json:"lines"`
+}
+
+// PinRecords returns the deterministic machine-readable records for pins.
+func PinRecords(pins []Pin, images []ImageRule) []PinRecord {
+	records := make([]PinRecord, 0, len(pins))
+	for _, p := range pins {
+		record := PinRecord{
+			File:         p.File,
+			Name:         p.Name,
+			Document:     p.Document,
+			DocumentKind: p.DocumentKind,
+			DocumentName: p.DocumentName,
+		}
+		if p.Kind == ImagePin {
+			record.Kind = "platform"
+			record.Image = p.Image
+			record.Digest = p.Digest
+			record.Lines.Image = p.imageScalar.line
+			record.Lines.Digest = p.digest.line
+			if rule, ok := imageRuleFor(images, p.Image); ok {
+				record.DigestType = rule.Digest
+			}
+			if host, _, _, err := splitImageRef(p.Image); err == nil && host == rhelHost {
+				record.Entitled = true
+			}
+		} else {
+			record.Kind = "artifact"
+			record.Version = p.Version
+			record.URL = p.URL
+			record.SHA256 = p.SHA256
+			record.Lines.Version = p.version.line
+			record.Lines.URL = p.source.line
+			record.Lines.SHA256 = p.digest.line
+		}
+		records = append(records, record)
+	}
+	sort.SliceStable(records, func(i, j int) bool {
+		a, b := records[i], records[j]
+		if a.File != b.File {
+			return a.File < b.File
+		}
+		if a.Document != b.Document {
+			return a.Document < b.Document
+		}
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		if a.Image != b.Image {
+			return a.Image < b.Image
+		}
+		return a.URL < b.URL
+	})
+	return records
+}
+
+// WritePinList writes the deterministic JSON list of pins to w.
+func WritePinList(w io.Writer, pins []Pin, images []ImageRule) error {
+	data, err := json.MarshalIndent(PinRecords(pins, images), "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	_, err = w.Write(data)
+	return err
 }
 
 // Result is what a check found for one pin.
@@ -345,6 +442,15 @@ func ApplyWithMoves(results []Result) (int, []Move, error) {
 
 // WriteMoves writes the moved pins as sorted, deterministic JSON.
 func WriteMoves(path string, moves []Move) error {
+	var buffer strings.Builder
+	if err := WriteMovesTo(&buffer, moves); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(buffer.String()), 0o644)
+}
+
+// WriteMovesTo writes the sorted, deterministic JSON to w.
+func WriteMovesTo(w io.Writer, moves []Move) error {
 	if moves == nil {
 		moves = []Move{}
 	}
@@ -353,7 +459,8 @@ func WriteMoves(path string, moves []Move) error {
 		return err
 	}
 	data = append(data, '\n')
-	return os.WriteFile(path, data, 0o644)
+	_, err = w.Write(data)
+	return err
 }
 
 func splitFileLines(text string) []fileLine {
@@ -450,8 +557,8 @@ func quote(v string, style yaml.Style) string {
 	}
 }
 
-// Find returns every pin under the roots, in a deterministic order.
-func Find(roots []string) ([]Pin, error) {
+// InputFiles returns every file that Find reads for the roots.
+func InputFiles(roots []string) ([]string, error) {
 	if len(roots) == 0 {
 		return nil, errors.New("no resource roots given")
 	}
@@ -490,7 +597,15 @@ func Find(roots []string) ([]Pin, error) {
 		}
 	}
 	sort.Strings(files)
+	return files, nil
+}
 
+// Find returns every pin under the roots, in a deterministic order.
+func Find(roots []string) ([]Pin, error) {
+	files, err := InputFiles(roots)
+	if err != nil {
+		return nil, err
+	}
 	var pins []Pin
 	for _, f := range files {
 		found, err := findInFile(f)
@@ -512,6 +627,7 @@ func findInFile(path string) ([]Pin, error) {
 	}
 	dec := yaml.NewDecoder(strings.NewReader(string(data)))
 	var out []Pin
+	docIndex := 0
 	for {
 		var doc yaml.Node
 		if err := dec.Decode(&doc); err != nil {
@@ -521,17 +637,25 @@ func findInFile(path string) ([]Pin, error) {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 		if p, ok := findPlatformPin(&doc, path); ok {
+			p.Document = docIndex
 			out = append(out, p)
 		}
 		docName := ""
+		docKind := ""
 		if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
-			docName = mappingScalar(mappingValue(doc.Content[0], "metadata"), "name")
+			root := doc.Content[0]
+			docName = mappingScalar(mappingValue(root, "metadata"), "name")
+			docKind = mappingScalar(root, "kind")
 		}
 		walk(&doc, nil, func(n, parent *yaml.Node) {
 			if p, ok := pinOf(n, parent, path, docName); ok {
+				p.Document = docIndex
+				p.DocumentName = docName
+				p.DocumentKind = docKind
 				out = append(out, p)
 			}
 		})
+		docIndex++
 	}
 	return out, nil
 }

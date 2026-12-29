@@ -11,7 +11,7 @@ on:
       dry_run:
         description: Run prepare and print the PR body without pushing or opening a pull request
         type: boolean
-        default: false
+        default: true
       replay_platform:
         description: Rebuild one platform manifest with its current pin in dry_run and fail if it differs
         type: string
@@ -65,6 +65,10 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/track-artifact"
+          if [ -e "$RUNNER_TEMP/track-artifact/moves.json" ] || [ -L "$RUNNER_TEMP/track-artifact/moves.json" ]; then
+            echo "::error::moves JSON already exists: $RUNNER_TEMP/track-artifact/moves.json" >&2
+            exit 1
+          fi
           ./bin/deskosctl track --fresh --write \
             --moves-out "$RUNNER_TEMP/track-artifact/moves.json" \
             --rules track.yaml resources | tee "$RUNNER_TEMP/track.out"
@@ -92,6 +96,8 @@ jobs:
       - name: Build the patch and verify changed paths
         if: ${{ !inputs.replay_platform }}
         id: changes
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
           patch="$RUNNER_TEMP/track-artifact/track.patch"
@@ -122,6 +128,20 @@ jobs:
                 exit 1
               fi
             done
+            if [ "${DRY_RUN:-false}" = "true" ]; then
+              echo "track patch stat:"
+              git diff --stat HEAD
+              exception_paths=()
+              while IFS= read -r f; do
+                case "$f" in
+                  tests/supply-chain/exceptions*.json) exception_paths+=("$f") ;;
+                esac
+              done < "$RUNNER_TEMP/track-artifact/changed.paths"
+              if [ "${#exception_paths[@]}" -gt 0 ]; then
+                echo "track exception record changes:"
+                git diff HEAD -- "${exception_paths[@]}"
+              fi
+            fi
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -145,12 +165,18 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
       statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           fetch-depth: 0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+      - name: Build deskosctl from main
+        run: go build -o "$RUNNER_TEMP/deskosctl-track" ./cmd/deskosctl
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: track-bump
@@ -165,6 +191,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
           STATUS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DESKOSCTL: ${{ runner.temp }}/deskosctl-track
           PR_TITLE: "chore(pins): track the checksum-pinned resources"
         run: |
           set -euo pipefail
@@ -177,6 +204,10 @@ jobs:
           repo_name="${GITHUB_REPOSITORY#*/}"
           if [ -z "${GITHUB_RUN_ID:-}" ]; then
             echo "::error::GITHUB_RUN_ID is missing" >&2
+            exit 1
+          fi
+          if [ -z "${STATUS_TOKEN:-}" ]; then
+            echo "::error::STATUS_TOKEN is missing" >&2
             exit 1
           fi
           run_url="${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
@@ -198,7 +229,12 @@ jobs:
             echo "::error::untracked files are not supported" >&2
             exit 1
           fi
-          if ! python3 tools/track-bump.py validate --root . --moves "$moves" --patch "$patch"; then
+          deskosctl="${DESKOSCTL:-$RUNNER_TEMP/deskosctl-track}"
+          if [ ! -x "$deskosctl" ]; then
+            echo "::error::deskosctl validator binary is missing: $deskosctl" >&2
+            exit 1
+          fi
+          if ! python3 tools/track-bump.py validate --root . --moves "$moves" --patch "$patch" --deskosctl "$deskosctl"; then
             echo "::error::artifact content validation failed" >&2
             exit 1
           fi
@@ -379,7 +415,7 @@ jobs:
           remote_ref=""
           verify_published_tip() {
             local status_json status_record creator state target_url prefix run_id run_json run_record
-            if ! status_json="$(gh api "repos/$owner/$repo_name/commits/$remote_sha/statuses?per_page=100")"; then
+            if ! status_json="$(GH_TOKEN="$STATUS_TOKEN" gh api "repos/$owner/$repo_name/commits/$remote_sha/statuses?per_page=100")"; then
               echo "::error::cannot read track/pins statuses" >&2
               return 1
             fi
@@ -420,7 +456,7 @@ jobs:
               echo "::error::published status target_url has no run id" >&2
               return 1
             fi
-            if ! run_json="$(gh api "repos/$owner/$repo_name/actions/runs/$run_id")"; then
+            if ! run_json="$(GH_TOKEN="$STATUS_TOKEN" gh api "repos/$owner/$repo_name/actions/runs/$run_id")"; then
               echo "::error::cannot read the publishing workflow run" >&2
               return 1
             fi
@@ -500,18 +536,34 @@ jobs:
               exit 1
             fi
           fi
-          if [ -z "${STATUS_TOKEN:-}" ]; then
-            echo "::error::STATUS_TOKEN is missing" >&2
-            exit 1
-          fi
-          if ! GH_TOKEN="$STATUS_TOKEN" gh api --method POST "repos/$owner/$repo_name/statuses/$pushed_sha" \
+          if ! status_response="$(GH_TOKEN="$STATUS_TOKEN" gh api --method POST "repos/$owner/$repo_name/statuses/$pushed_sha" \
             -f state=success \
             -f context=deskos-track/published \
             -f description="Track bump published by track.yml" \
-            -f target_url="$run_url" >/dev/null; then
+            -f target_url="$run_url")"; then
             echo "::error::cannot record the published status on track/pins" >&2
             exit 1
           fi
+          if ! post_record="$(printf '%s' "$status_response" | jq -c '{creator: .creator.login, context: .context, state: .state, target_url: .target_url}')"; then
+            echo "::error::cannot parse the published status response" >&2
+            exit 1
+          fi
+          for field in creator context state target_url; do
+            if ! post_value="$(printf '%s' "$post_record" | jq -r --arg field "$field" '.[$field] // empty')"; then
+              echo "::error::cannot read published status response $field" >&2
+              exit 1
+            fi
+            case "$field" in
+              creator) expected="github-actions[bot]" ;;
+              context) expected="deskos-track/published" ;;
+              state) expected="success" ;;
+              target_url) expected="$run_url" ;;
+            esac
+            if [ "$post_value" != "$expected" ]; then
+              echo "::error::published status response $field is not $expected" >&2
+              exit 1
+            fi
+          done
           if [ -n "$pr_number" ]; then
             if ! gh pr edit "$pr_number" --body-file "$body"; then
               echo "::error::cannot update track pull request" >&2

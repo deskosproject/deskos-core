@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
+import difflib
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,15 +50,176 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 GENERATED_COMMENT_ANY_RE = re.compile(
     r"^\s*# \S+ (?:index|linux/amd64), resolved \d{4}-\d{2}-\d{2}(?:, version .+)?\.$"
 )
-SCALAR_PREFIX_RE_CACHE: dict[str, re.Pattern[str]] = {}
 
 
-def scalar_line_re(key: str) -> re.Pattern[str]:
-    pattern = SCALAR_PREFIX_RE_CACHE.get(key)
-    if pattern is None:
-        pattern = re.compile(r"^([ \t]*" + re.escape(key) + r":[ \t]*)(.*)$", re.S)
-        SCALAR_PREFIX_RE_CACHE[key] = pattern
-    return pattern
+@dataclasses.dataclass
+class PinRecord:
+    file: str
+    kind: str
+    name: str
+    document: int
+    document_kind: str
+    document_name: str
+    image: str
+    url: str
+    digest: str
+    version: str
+    sha256: str
+    digest_type: str
+    entitled: bool
+    lines: dict[str, int]
+
+    def key(self) -> tuple:
+        return (self.file, self.kind, self.document, self.name)
+
+    def decoded(self) -> tuple:
+        return (self.image, self.url, self.digest, self.version, self.sha256)
+
+
+def image_tag(raw: str) -> str:
+    if "@" in raw or "/" not in raw:
+        raise ValueError(f"{raw} has no tag")
+    _, rest = raw.split("/", 1)
+    slash = rest.rfind("/")
+    colon = rest.rfind(":")
+    if colon > slash:
+        return rest[colon + 1:]
+    return "latest"
+
+
+def list_pins(deskosctl: str, tree_root: pathlib.Path) -> list[PinRecord]:
+    tree_root = pathlib.Path(tree_root).resolve()
+    binary = pathlib.Path(deskosctl)
+    if not binary.is_absolute():
+        binary = (pathlib.Path.cwd() / binary).resolve()
+    if not binary.is_file():
+        raise RuntimeError(f"deskosctl binary {binary} not found")
+    result = subprocess.run(
+        [
+            str(binary), "track", "--list-pins-json",
+            "--rules", "track.yaml", "resources",
+        ],
+        cwd=tree_root,
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "deskosctl pin list failed")
+    try:
+        rows = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"pin list is not JSON: {exc}") from exc
+    if not isinstance(rows, list):
+        raise ValueError("pin list is not a list")
+    records: list[PinRecord] = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"pin {index} is not an object")
+        kind = row.get("kind")
+        if kind not in ("platform", "artifact"):
+            raise ValueError(f"pin {index} has invalid kind {kind!r}")
+        file_value = row.get("file")
+        name = row.get("name")
+        document = row.get("document")
+        document_kind = row.get("document_kind")
+        document_name = row.get("document_name")
+        if not isinstance(file_value, str) or not file_value:
+            raise ValueError(f"pin {index} has no file")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"pin {index} has no name")
+        if not isinstance(document, int) or document < 0:
+            raise ValueError(f"pin {index} has invalid document index")
+        if not isinstance(document_kind, str) or not isinstance(document_name, str):
+            raise ValueError(f"pin {index} has invalid document identity")
+        path = pathlib.Path(file_value)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError(f"pin {index} has unsafe file {file_value!r}")
+        text_fields = {}
+        for field in ("image", "url", "digest", "version", "sha256", "digest_type"):
+            value = row.get(field, "") or ""
+            if not isinstance(value, str):
+                raise ValueError(f"pin {index} field {field} must be a string")
+            text_fields[field] = value
+        entitled = row.get("entitled")
+        if not isinstance(entitled, bool):
+            raise ValueError(f"pin {index} entitled must be a boolean")
+        raw_lines = row.get("lines")
+        if not isinstance(raw_lines, dict):
+            raise ValueError(f"pin {index} has no lines object")
+        lines: dict[str, int] = {}
+        for field, value in raw_lines.items():
+            if not isinstance(field, str) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"pin {index} has invalid line for {field!r}")
+            lines[field] = value
+        required = ("image", "digest") if kind == "platform" else ("version", "url", "sha256")
+        for field in required:
+            if field not in lines:
+                raise ValueError(f"{kind} pin {name} lacks {field} line")
+        if kind == "platform" and (not text_fields["image"] or not text_fields["digest"]):
+            raise ValueError(f"platform pin {name} lacks image or digest")
+        if kind == "artifact" and not (text_fields["version"] and text_fields["url"] and text_fields["sha256"]):
+            raise ValueError(f"artifact pin {name} lacks version, url or sha256")
+        records.append(PinRecord(
+            file=path.as_posix(),
+            kind=kind,
+            name=name,
+            document=document,
+            document_kind=document_kind,
+            document_name=document_name,
+            image=text_fields["image"],
+            url=text_fields["url"],
+            digest=text_fields["digest"],
+            version=text_fields["version"],
+            sha256=text_fields["sha256"],
+            digest_type=text_fields["digest_type"],
+            entitled=entitled,
+            lines=lines,
+        ))
+    records.sort(key=lambda item: (item.file, item.document, item.kind, item.name, item.image, item.url))
+    return records
+
+
+@contextlib.contextmanager
+def base_worktree(root: pathlib.Path):
+    root = pathlib.Path(root).resolve()
+    with tempfile.TemporaryDirectory() as tmp:
+        worktree = pathlib.Path(tmp) / "base"
+        added = subprocess.run(
+            ["git", "-C", str(root), "worktree", "add", "--detach", "--quiet", str(worktree), "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+        if added.returncode != 0:
+            raise RuntimeError(added.stderr.strip() or "cannot create base worktree")
+        try:
+            yield worktree
+        finally:
+            subprocess.run(
+                ["git", "-C", str(root), "worktree", "remove", "--force", str(worktree)],
+                capture_output=True,
+            )
+            subprocess.run(["git", "-C", str(root), "worktree", "prune"], capture_output=True)
+
+
+@contextlib.contextmanager
+def materialized_candidate(root: pathlib.Path, changes: dict[str, tuple[str, str]]):
+    root = pathlib.Path(root).resolve()
+    with tempfile.TemporaryDirectory() as tmp:
+        candidate = pathlib.Path(tmp) / "candidate"
+        candidate.mkdir()
+        for relpath in ("track.yaml",):
+            source = root / relpath
+            if source.is_file():
+                shutil.copy2(source, candidate / relpath)
+        resources = root / "resources"
+        if resources.is_dir():
+            shutil.copytree(resources, candidate / "resources")
+        for path, (_old, new) in changes.items():
+            if path == "track.yaml" or path.startswith("resources/"):
+                target = candidate / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(new, encoding="utf-8")
+        yield candidate
 
 
 @dataclasses.dataclass
@@ -321,11 +485,11 @@ def load_moves(root: pathlib.Path, path: pathlib.Path) -> list[Move]:
                 raise ValueError(f"platform move {name} digests are not canonical sha256")
             if move.digest_type not in ("index", "linux/amd64"):
                 raise ValueError(f"platform move {name} has invalid digest_type {move.digest_type!r}")
-            if move.needs_entitled != (name in ENTITLED_PLATFORMS):
-                raise ValueError(f"platform move {name} has an inconsistent needs_entitled_confirmation")
         else:
             if not move.old_url or not move.new_url:
                 raise ValueError(f"artifact move {name} lacks url values")
+            if move.url != move.old_url:
+                raise ValueError(f"artifact move {name} url does not match old_url")
             if not HEX64_RE.fullmatch(move.old_sha256) or not HEX64_RE.fullmatch(move.new_sha256):
                 raise ValueError(f"artifact move {name} sha256 values are not 64 hex digits")
             if move.needs_entitled:
@@ -342,7 +506,28 @@ def load_moves(root: pathlib.Path, path: pathlib.Path) -> list[Move]:
     return moves
 
 
-def split_line_eol(line: str) -> tuple[str, str]:
+def move_key(move: Move) -> tuple:
+    return (
+        move.kind, move.file, move.name, move.image, move.old_value, move.new_value,
+        move.old_url, move.new_url, move.old_sha256, move.new_sha256, move.digest_type,
+        move.needs_entitled,
+    )
+
+
+def check_generated_comment(line: str, image: str, digest_type: str) -> None:
+    body = line.rstrip("\r\n")
+    tag = image_tag(image)
+    pattern = re.compile(
+        r"^[ \t]*# " + re.escape(tag) + " " + re.escape(digest_type)
+        + r", resolved \d{4}-\d{2}-\d{2}(?:, version [^\r\n]+)?\.$"
+    )
+    if not pattern.fullmatch(body):
+        raise ValueError(
+            f"generated comment does not match {tag} {digest_type}: {body.strip()!r}"
+        )
+
+
+def split_text_eol(line: str) -> tuple[str, str]:
     if line.endswith("\r\n"):
         return line[:-2], "\r\n"
     if line.endswith("\n"):
@@ -350,177 +535,254 @@ def split_line_eol(line: str) -> tuple[str, str]:
     return line, ""
 
 
-def parse_scalar_line(line: str, key: str) -> tuple[str, str, str, str, str] | None:
-    if not line:
-        return None
-    body, eol = split_line_eol(line)
-    match = scalar_line_re(key).match(body)
-    if not match:
-        return None
+def expected_scalar_line(line: str, key: str, old_value: str, new_value: str) -> str:
+    body, eol = split_text_eol(line)
+    match = re.match(r'^([ \t]*(?:"?' + re.escape(key) + r'"?):[ \t]*)(.*)$', body, re.S)
+    if match is None:
+        raise ValueError(f"line does not declare a {key} scalar")
     prefix = match.group(1)
     rest = match.group(2)
     if not rest:
-        return None
+        raise ValueError(f"line has no {key} scalar value")
     if rest[0] in ("'", '"'):
         quote = rest[0]
         end = 1
-        while end < len(rest):
-            if rest[end] == quote and rest[end - 1] != "\\":
+        if quote == "'":
+            chars = []
+            while end < len(rest):
+                if rest[end] == "'":
+                    if end + 1 < len(rest) and rest[end + 1] == "'":
+                        chars.append("'")
+                        end += 2
+                        continue
+                    end += 1
+                    break
+                chars.append(rest[end])
                 end += 1
-                break
-            end += 1
-        if end > len(rest) or rest[end - 1] != quote:
-            return None
-        value = rest[1:end - 1]
+            else:
+                raise ValueError(f"unterminated single-quoted {key} scalar")
+            decoded = "".join(chars)
+        else:
+            while end < len(rest):
+                if rest[end] == "\\" and end + 1 < len(rest):
+                    end += 2
+                    continue
+                if rest[end] == '"':
+                    end += 1
+                    break
+                end += 1
+            else:
+                raise ValueError(f"unterminated double-quoted {key} scalar")
+            try:
+                decoded = json.loads(rest[:end])
+                if not isinstance(decoded, str):
+                    raise ValueError
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise ValueError(f"cannot decode double-quoted {key} scalar") from exc
+        if decoded != old_value:
+            raise ValueError(f"{key} scalar is {decoded!r}, expected {old_value!r}")
         suffix = rest[end:]
-        return value, prefix, suffix, eol, quote
+        return prefix + quote + new_value + quote + suffix + eol
     end = len(rest)
-    for i, ch in enumerate(rest):
-        if ch in " \t":
-            end = i
+    for index, char in enumerate(rest):
+        if char in " \t":
+            end = index
             break
-    value = rest[:end]
-    return value, prefix, rest[end:], eol, ""
-
-
-def replace_scalar_line(line: str, key: str, old_value: str, new_value: str) -> str:
-    parsed = parse_scalar_line(line, key)
-    if parsed is None:
-        raise ValueError(f"line does not declare a {key} scalar")
-    value, prefix, suffix, eol, quote = parsed
-    if value != old_value:
-        raise ValueError(f"{key} is {value!r}, expected {old_value!r}")
-    if quote:
-        new_value = quote + new_value + quote
+    token = rest[:end]
+    if token != old_value:
+        raise ValueError(f"{key} scalar is {token!r}, expected {old_value!r}")
+    suffix = rest[end:]
     return prefix + new_value + suffix + eol
 
 
-@dataclasses.dataclass
-class CommentExpectation:
-    move: Move
-    indent: str
-    eol: str
-
-
-def validate_generated_comment_line(line: str, expectation: CommentExpectation) -> None:
-    body, eol = split_line_eol(line)
-    move = expectation.move
-    tag = move.image.rsplit(":", 1)[1] if ":" in move.image else ""
-    if not tag or "/" in tag or "@" in tag:
-        raise ValueError(f"platform move {move.name} image has no tag")
-    pattern = re.compile(
-        r"^" + re.escape(expectation.indent) + r"# " + re.escape(tag) + " "
-        + re.escape(move.digest_type) + r", resolved \d{4}-\d{2}-\d{2}"
-        + r"(?:, version [^\r\n]+)?\.$"
-    )
-    if not pattern.fullmatch(body):
-        raise ValueError(
-            f"{move.file}: generated comment does not match {tag} {move.digest_type}: {body.strip()!r}"
-        )
-    if eol != expectation.eol:
-        raise ValueError(f"{move.file}: generated comment line ending changed")
-
-
-def validate_move_files(root: pathlib.Path, moves: list[Move], changes: dict[str, tuple[str, str]]) -> None:
+def validate_move_files(
+    moves: list[Move],
+    changes: dict[str, tuple[str, str]],
+    base_pins: list[PinRecord],
+    candidate_pins: list[PinRecord],
+) -> dict[tuple, tuple[PinRecord, PinRecord]]:
     move_files = sorted({move.file for move in moves})
     changed_yaml = sorted(path for path in changes if path.endswith((".yaml", ".yml")))
     if changed_yaml != move_files:
         extra = sorted(set(changed_yaml) - set(move_files))
         missing = sorted(set(move_files) - set(changed_yaml))
         raise ValueError(f"moves JSON and YAML diff differ: missing={missing} extra={extra}")
+
+    base_by_key: dict[tuple, PinRecord] = {}
+    for pin in base_pins:
+        if pin.key() in base_by_key:
+            raise ValueError(f"duplicate original pin {pin.key()}")
+        base_by_key[pin.key()] = pin
+    candidate_by_key: dict[tuple, PinRecord] = {}
+    for pin in candidate_pins:
+        if pin.key() in candidate_by_key:
+            raise ValueError(f"duplicate candidate pin {pin.key()}")
+        candidate_by_key[pin.key()] = pin
+    if set(base_by_key) != set(candidate_by_key):
+        missing = sorted(set(base_by_key) - set(candidate_by_key))
+        extra = sorted(set(candidate_by_key) - set(base_by_key))
+        raise ValueError(f"pin set changed between base and candidate: missing={missing} extra={extra}")
+    changed_keys: set[tuple] = set()
+    for key, base_pin in base_by_key.items():
+        candidate_pin = candidate_by_key[key]
+        if (base_pin.document_kind, base_pin.document_name) != (
+            candidate_pin.document_kind, candidate_pin.document_name
+        ):
+            raise ValueError(f"pin identity changed for {key}")
+        if (base_pin.digest_type, base_pin.entitled) != (candidate_pin.digest_type, candidate_pin.entitled):
+            raise ValueError(f"pin rule metadata changed for {key}")
+        if base_pin.decoded() != candidate_pin.decoded():
+            changed_keys.add(key)
+
+    bound: dict[tuple, tuple[PinRecord, PinRecord]] = {}
+    move_keys: set[tuple] = set()
+    for move in moves:
+        if move.kind == "platform":
+            candidates = [
+                pin for pin in base_pins
+                if pin.kind == "platform"
+                and pin.file == move.file
+                and pin.name == move.name
+                and pin.image == move.image
+                and pin.digest == move.old_value
+            ]
+            if len(candidates) != 1:
+                raise ValueError(
+                    f"{move.file}: platform move {move.name!r} does not match exactly one original Platform pin"
+                )
+            base_pin = candidates[0]
+            key = base_pin.key()
+            if key in move_keys:
+                raise ValueError(f"{move.file}: duplicate move for platform {base_pin.name}")
+            if move.digest_type != base_pin.digest_type:
+                raise ValueError(
+                    f"{move.file}: platform {base_pin.name} digest type {move.digest_type!r} "
+                    f"does not match track.yaml rule {base_pin.digest_type!r}"
+                )
+            if move.needs_entitled != base_pin.entitled:
+                raise ValueError(
+                    f"{move.file}: platform {base_pin.name} needs_entitled_confirmation "
+                    f"{move.needs_entitled} does not match trusted identity {base_pin.entitled}"
+                )
+            candidate_pin = candidate_by_key[key]
+            if (
+                candidate_pin.image != move.image
+                or candidate_pin.digest != move.new_value
+                or candidate_pin.digest_type != base_pin.digest_type
+                or candidate_pin.entitled != base_pin.entitled
+            ):
+                raise ValueError(
+                    f"{move.file}: candidate platform {base_pin.name} does not match moves JSON"
+                )
+        else:
+            if move.url != move.old_url:
+                raise ValueError(f"{move.file}: artifact move {move.name} url does not match old_url")
+            candidates = [
+                pin for pin in base_pins
+                if pin.kind == "artifact"
+                and pin.file == move.file
+                and pin.name == move.name
+                and pin.version == move.old_value
+                and pin.url == move.old_url
+                and pin.sha256 == move.old_sha256
+            ]
+            if len(candidates) != 1:
+                raise ValueError(
+                    f"{move.file}: artifact move {move.name!r} does not match exactly one original source"
+                )
+            base_pin = candidates[0]
+            key = base_pin.key()
+            if key in move_keys:
+                raise ValueError(f"{move.file}: duplicate move for artifact {base_pin.name}")
+            candidate_pin = candidate_by_key[key]
+            if (
+                candidate_pin.version != move.new_value
+                or candidate_pin.url != move.new_url
+                or candidate_pin.sha256 != move.new_sha256
+            ):
+                raise ValueError(
+                    f"{move.file}: candidate artifact {base_pin.name} does not match moves JSON"
+                )
+        move_keys.add(key)
+        bound[move_key(move)] = (base_pin, candidate_pin)
+    if changed_keys != move_keys:
+        missing = sorted(move_keys - changed_keys)
+        extra = sorted(changed_keys - move_keys)
+        raise ValueError(f"changed decoded pins and moves JSON differ: missing={missing} extra={extra}")
+
     by_file: dict[str, list[Move]] = {}
     for move in moves:
         by_file.setdefault(move.file, []).append(move)
     for file_rel in move_files:
         old_text, new_text = changes[file_rel]
-        file_moves = by_file[file_rel]
-        platform_moves = [move for move in file_moves if move.kind == "platform"]
-        artifact_moves = [move for move in file_moves if move.kind == "artifact"]
-        if len(platform_moves) > 1:
-            raise ValueError(f"{file_rel}: multiple platform moves in one file are not supported")
         old_lines = old_text.splitlines(keepends=True)
-        expected: list[str | CommentExpectation] = list(old_lines)
-        for move in platform_moves:
-            image_values = []
-            for line in old_lines:
-                parsed = parse_scalar_line(line, "image")
-                if parsed is not None:
-                    image_values.append(parsed[0])
-            if not image_values or any(value != move.image for value in image_values):
-                raise ValueError(
-                    f"{file_rel}: platform image {image_values!r} does not match moves JSON {move.image!r}"
-                )
-            digest_hits = [
-                (index, line)
-                for index, line in enumerate(expected)
-                if isinstance(line, str)
-                and (parsed := parse_scalar_line(line, "digest")) is not None
-                and parsed[0] == move.old_value
-            ]
-            if len(digest_hits) != 1:
-                raise ValueError(
-                    f"{file_rel}: expected one Platform digest {move.old_value}, found {len(digest_hits)}"
-                )
-            digest_index, digest_line = digest_hits[0]
-            new_digest_line = replace_scalar_line(digest_line, "digest", move.old_value, move.new_value)
-            digest_body, digest_eol = split_line_eol(digest_line)
-            indent = digest_body[: len(digest_body) - len(digest_body.lstrip(" \t"))]
-            old_comment_index = digest_index - 1
-            old_comment = None
-            if old_comment_index >= 0 and isinstance(expected[old_comment_index], str):
-                comment_body, _ = split_line_eol(expected[old_comment_index])
-                if GENERATED_COMMENT_ANY_RE.match(comment_body):
-                    old_comment = expected[old_comment_index]
-            if old_comment is not None:
-                _, comment_eol = split_line_eol(old_comment)
-                expected[old_comment_index] = CommentExpectation(move, indent, comment_eol)
-                expected[digest_index] = new_digest_line
+        new_lines = new_text.splitlines(keepends=True)
+        allowed_old: set[int] = set()
+        allowed_new: set[int] = set()
+        for move in by_file[file_rel]:
+            base_pin, candidate_pin = bound[move_key(move)]
+            if base_pin.kind == "platform":
+                scalar_fields = [
+                    ("image", base_pin.image, candidate_pin.image),
+                    ("digest", base_pin.digest, candidate_pin.digest),
+                ]
             else:
-                expected[digest_index] = new_digest_line
-                expected.insert(digest_index, CommentExpectation(move, indent, digest_eol))
-        consumed: set[tuple[str, int]] = set()
-        for move in artifact_moves:
-            changed = False
-            for key, old_val, new_val in (
-                ("version", move.old_value, move.new_value),
-                ("url", move.old_url, move.new_url),
-                ("sha256", move.old_sha256, move.new_sha256),
-            ):
-                match_index = None
-                for index, line in enumerate(expected):
-                    if not isinstance(line, str) or (key, index) in consumed:
-                        continue
-                    parsed = parse_scalar_line(line, key)
-                    if parsed is not None and parsed[0] == old_val:
-                        match_index = index
-                        break
-                if match_index is None:
-                    raise ValueError(
-                        f"{file_rel}: artifact move {move.name} has no {key} scalar matching {old_val!r}"
-                    )
-                consumed.add((key, match_index))
-                line = expected[match_index]
-                assert isinstance(line, str)
-                expected[match_index] = replace_scalar_line(line, key, old_val, new_val)
-                if old_val != new_val:
-                    changed = True
-            if not changed:
-                raise ValueError(f"{file_rel}: artifact move {move.name} changes no scalar")
-        actual_lines = new_text.splitlines(keepends=True)
-        if len(actual_lines) != len(expected):
-            raise ValueError(
-                f"{file_rel}: YAML changes lines outside the scalar and generated comment lines"
-            )
-        for number, (want, got) in enumerate(zip(expected, actual_lines), 1):
-            if isinstance(want, CommentExpectation):
+                scalar_fields = [
+                    ("version", base_pin.version, candidate_pin.version),
+                    ("url", base_pin.url, candidate_pin.url),
+                    ("sha256", base_pin.sha256, candidate_pin.sha256),
+                ]
+            for field, old_value, new_value in scalar_fields:
+                old_index = base_pin.lines[field] - 1
+                new_index = candidate_pin.lines[field] - 1
+                if old_index < 0 or old_index >= len(old_lines) or new_index < 0 or new_index >= len(new_lines):
+                    raise ValueError(f"{file_rel}: scalar {field} line is out of range")
                 try:
-                    validate_generated_comment_line(got, want)
+                    expected_line = expected_scalar_line(
+                        old_lines[old_index], field, old_value, new_value
+                    )
                 except ValueError as exc:
-                    raise ValueError(f"{file_rel}:{number}: {exc}") from exc
-            elif got != want:
-                raise ValueError(
-                    f"{file_rel}:{number}: change outside moves JSON scalar lines or inconsistent with moves"
-                )
+                    raise ValueError(f"{file_rel}:{old_index + 1}: {exc}") from exc
+                if new_lines[new_index] != expected_line:
+                    raise ValueError(
+                        f"{file_rel}:{new_index + 1}: {field} line changed text outside its scalar value"
+                    )
+                allowed_old.add(old_index)
+                allowed_new.add(new_index)
+            if base_pin.kind == "platform":
+                digest_index = candidate_pin.lines["digest"] - 1
+                if digest_index < 1:
+                    raise ValueError(f"{file_rel}: generated comment line is missing above digest")
+                comment_index = digest_index - 1
+                try:
+                    check_generated_comment(
+                        new_lines[comment_index], candidate_pin.image, base_pin.digest_type
+                    )
+                except ValueError as exc:
+                    raise ValueError(f"{file_rel}:{comment_index + 1}: {exc}") from exc
+                allowed_new.add(comment_index)
+                old_digest_index = base_pin.lines["digest"] - 1
+                if old_digest_index >= 1:
+                    old_comment_body = old_lines[old_digest_index - 1].rstrip("\r\n")
+                    if GENERATED_COMMENT_ANY_RE.match(old_comment_body):
+                        allowed_old.add(old_digest_index - 1)
+        matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                continue
+            if tag == "delete":
+                raise ValueError(f"{file_rel}: YAML deletes lines instead of changing scalars")
+            for index in range(i1, i2):
+                if index not in allowed_old:
+                    raise ValueError(
+                        f"{file_rel}:{index + 1}: change outside moved pin scalar lines"
+                    )
+            for index in range(j1, j2):
+                if index not in allowed_new:
+                    raise ValueError(
+                        f"{file_rel}:{index + 1}: change outside moved pin scalar lines or generated comment"
+                    )
+    return bound
 
 
 def git_changes(root: pathlib.Path) -> dict[str, tuple[str, str]]:
@@ -554,7 +816,8 @@ def git_changes(root: pathlib.Path) -> dict[str, tuple[str, str]]:
     return changes
 
 
-def load_patch_changes(root: pathlib.Path, patch: pathlib.Path) -> dict[str, tuple[str, str]]:
+@contextlib.contextmanager
+def patch_worktree(root: pathlib.Path, patch: pathlib.Path):
     root = pathlib.Path(root).resolve()
     patch = pathlib.Path(patch)
     if patch.is_symlink() or not patch.is_file():
@@ -640,13 +903,18 @@ def load_patch_changes(root: pathlib.Path, patch: pathlib.Path) -> dict[str, tup
                 )
             if not changes:
                 raise ValueError("patch has no changes")
-            return changes
+            yield worktree, changes
         finally:
             subprocess.run(
                 ["git", "-C", str(root), "worktree", "remove", "--force", str(worktree)],
                 capture_output=True,
             )
             subprocess.run(["git", "-C", str(root), "worktree", "prune"], capture_output=True)
+
+
+def load_patch_changes(root: pathlib.Path, patch: pathlib.Path) -> dict[str, tuple[str, str]]:
+    with patch_worktree(root, patch) as (_worktree, changes):
+        return changes
 
 
 def load_matrix_rel(root: pathlib.Path) -> dict[str, str]:
@@ -666,34 +934,55 @@ def load_matrix_rel(root: pathlib.Path) -> dict[str, str]:
     return out
 
 
-def validate_full_changes(root: pathlib.Path, moves: list[Move], changes: dict[str, tuple[str, str]]) -> None:
+def validate_full_changes(
+    root: pathlib.Path,
+    moves: list[Move],
+    changes: dict[str, tuple[str, str]],
+    deskosctl: str | None = None,
+    base_pins: list[PinRecord] | None = None,
+    candidate_pins: list[PinRecord] | None = None,
+) -> None:
     root = pathlib.Path(root).resolve()
     yaml_changes = {path: value for path, value in changes.items() if path.endswith((".yaml", ".yml"))}
     move_files = {move.file for move in moves}
     for path in changes:
         if path.endswith((".yaml", ".yml")) and path not in move_files:
             raise ValueError(f"change outside the track allowlist: {path}")
-    validate_move_files(root, moves, yaml_changes)
+    if base_pins is None or candidate_pins is None:
+        if deskosctl is None:
+            raise ValueError("deskosctl is required to compare pins")
+        base_pins = list_pins(deskosctl, root)
+        with materialized_candidate(root, changes) as candidate:
+            candidate_pins = list_pins(deskosctl, candidate)
+    bound = validate_move_files(moves, yaml_changes, base_pins, candidate_pins)
     matrix = load_matrix_rel(root)
     platform_moves = [move for move in moves if move.kind == "platform"]
-    public_moves = {move.name: move for move in platform_moves if move.name not in ENTITLED_PLATFORMS}
-    expected_exceptions: dict[str, Move] = {}
-    for name, move in public_moves.items():
+    public_moves: dict[str, tuple[Move, PinRecord]] = {}
+    for move in platform_moves:
+        base_pin, _candidate_pin = bound[move_key(move)]
+        if base_pin.kind != "platform":
+            raise ValueError(f"platform move {move.name} did not bind to a Platform pin")
+        if not base_pin.entitled:
+            if base_pin.name in public_moves:
+                raise ValueError(f"multiple moves for platform {base_pin.name}")
+            public_moves[base_pin.name] = (move, base_pin)
+    expected_exceptions: dict[str, tuple[Move, PinRecord]] = {}
+    for name, pair in public_moves.items():
         if name not in matrix:
             raise ValueError(f"moved public platform {name} has no exception record in the matrix")
         record_rel = matrix[name]
         if record_rel in expected_exceptions:
             raise ValueError(f"two moved platforms share exception record {record_rel}")
-        expected_exceptions[record_rel] = move
-    for record_rel, move in expected_exceptions.items():
+        expected_exceptions[record_rel] = pair
+    for record_rel, (move, base_pin) in expected_exceptions.items():
         if record_rel not in changes:
-            raise ValueError(f"exception record {record_rel} was not updated for moved platform {move.name}")
+            raise ValueError(f"exception record {record_rel} was not updated for moved platform {base_pin.name}")
         old_text, new_text = changes[record_rel]
         record = json.loads(old_text)
         base = record.get("base") or {}
-        if base.get("image") != move.image:
-            raise ValueError(f"{record_rel}: exception base.image does not match {move.image}")
-        expected = update_base_digest_text(old_text, move.old_value, move.new_value)
+        if base.get("image") != base_pin.image:
+            raise ValueError(f"{record_rel}: exception base.image does not match {base_pin.image}")
+        expected = update_base_digest_text(old_text, base_pin.digest, move.new_value)
         if new_text != expected:
             raise ValueError(f"{record_rel}: exception change is not only base.digest from old to new")
     public_names = set(public_moves)
@@ -1133,17 +1422,21 @@ def prepare(
         extra = sorted(set(changes_on_disk) - move_files)
         missing = sorted(move_files - set(changes_on_disk))
         raise ValueError(f"moves JSON and git diff differ: missing={missing} extra={extra}")
-    validate_move_files(root, moves, changes_on_disk)
+    with base_worktree(root) as base_root:
+        base_pins = list_pins(deskosctl, base_root)
+        candidate_pins = list_pins(deskosctl, root)
+    bound = validate_move_files(moves, changes_on_disk, base_pins, candidate_pins)
     platform_moves = [move for move in moves if move.kind == "platform"]
     artifact_moves = [move for move in moves if move.kind == "artifact"]
     changes = []
     for move in platform_moves:
-        if move.name in ENTITLED_PLATFORMS:
-            if not move.needs_entitled:
-                raise ValueError(f"{move.name} must carry needs-entitled-confirmation")
+        identity, _candidate_pin = bound[move_key(move)]
+        if identity.kind != "platform":
+            raise ValueError(f"platform move {move.name} did not bind to a Platform pin")
+        if identity.entitled:
             pin = PlatformData(
-                name=move.name,
-                image=move.image,
+                name=identity.name,
+                image=identity.image,
                 digest=move.new_value,
                 manifest=None,
                 manifest_names=[],
@@ -1151,18 +1444,18 @@ def prepare(
                 file=move.file,
             )
         else:
-            if move.name not in matrix:
-                raise ValueError(f"image publish matrix has no exception record for published platform {move.name}")
-            pin = plan_platform(deskosctl, root / "resources", move.name, runner, root)
+            if identity.name not in matrix:
+                raise ValueError(f"image publish matrix has no exception record for published platform {identity.name}")
+            pin = plan_platform(deskosctl, root / "resources", identity.name, runner, root)
             if pin.entitled:
-                raise ValueError(f"{move.name} must not be planned as a public platform")
-            if pin.image != move.image:
-                raise ValueError(f"plan image {pin.image} does not match moves JSON {move.image}")
+                raise ValueError(f"{identity.name} must not be planned as a public platform")
+            if pin.image != identity.image:
+                raise ValueError(f"plan image {pin.image} does not match Platform pin {identity.image}")
             if pin.digest != move.new_value:
                 raise ValueError(f"plan digest {pin.digest} does not match moves JSON {move.new_value}")
             pin.file = move.file
         changes.append(
-            PlatformChange(pin=pin, old_digest=move.old_value, digest_type=move.digest_type)
+            PlatformChange(pin=pin, old_digest=identity.digest, digest_type=identity.digest_type)
         )
     manifest_results: dict[str, ManifestResult] = {}
     manifest_diffs: dict[str, tuple[list[str], list[str]]] = {}
@@ -1218,6 +1511,7 @@ def main(argv: list[str] | None = None) -> int:
     validate.add_argument("--root", default=".")
     validate.add_argument("--moves", required=True)
     validate.add_argument("--patch", required=True)
+    validate.add_argument("--deskosctl", default="bin/deskosctl")
     replay = sub.add_parser("replay")
     replay.add_argument("--root", default=".")
     replay.add_argument("--deskosctl", default="bin/deskosctl")
@@ -1238,8 +1532,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "validate":
             root = pathlib.Path(args.root)
             moves = load_moves(root, pathlib.Path(args.moves))
-            changes = load_patch_changes(root, pathlib.Path(args.patch))
-            validate_full_changes(root, moves, changes)
+            with patch_worktree(root, pathlib.Path(args.patch)) as (worktree, changes):
+                base_pins = list_pins(args.deskosctl, root)
+                candidate_pins = list_pins(args.deskosctl, worktree)
+                validate_full_changes(
+                    root, moves, changes,
+                    base_pins=base_pins, candidate_pins=candidate_pins,
+                )
             print(f"patch validated: {len(changes)} file(s), {len(moves)} move(s)")
         else:
             result = replay_manifest(pathlib.Path(args.root), args.deskosctl, args.platform)

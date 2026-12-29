@@ -484,3 +484,326 @@ func TestTrackCLIWriteFailClosedOnAmbiguousIndex(t *testing.T) {
 		t.Fatalf("ambiguous index changed the file:\n%s", after)
 	}
 }
+
+func TestOpenMovesOutCreatesOnlyNewRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	valid := filepath.Join(dir, "moves.json")
+	file, err := openMovesOut(valid)
+	if err != nil {
+		t.Fatalf("new path rejected: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(valid); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("created output stat = %v %v", info, err)
+	}
+	if _, err := openMovesOut(valid); err == nil || !strings.Contains(err.Error(), "file exists") {
+		t.Fatalf("existing output error = %v", err)
+	}
+	neighbor := filepath.Join(dir, "report.json")
+	if err := os.WriteFile(neighbor, []byte("sentinel\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openMovesOut(neighbor + string(os.PathSeparator)); err == nil || !strings.Contains(err.Error(), "path separator") {
+		t.Fatalf("trailing separator error = %v", err)
+	}
+	if _, err := openMovesOut(filepath.Join(dir, "missing", "moves.json")); err == nil || !strings.Contains(err.Error(), "no such file or directory") {
+		t.Fatalf("missing parent error = %v", err)
+	}
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(neighbor, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openMovesOut(link); err == nil || !strings.Contains(err.Error(), "file exists") {
+		t.Fatalf("symlink output error = %v", err)
+	}
+	dangling := filepath.Join(dir, "dangling.json")
+	if err := os.Symlink(filepath.Join(dir, "absent.json"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openMovesOut(dangling); err == nil || !strings.Contains(err.Error(), "file exists") {
+		t.Fatalf("dangling symlink error = %v", err)
+	}
+	literal := dir + string(os.PathSeparator) + `scratch\report.json`
+	file, err = openMovesOut(literal)
+	if err != nil {
+		t.Fatalf("literal backslash path rejected: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(literal); err != nil {
+		t.Fatalf("literal backslash name was not created: %v", err)
+	}
+	if data, err := os.ReadFile(neighbor); err != nil || string(data) != "sentinel\n" {
+		t.Fatalf("neighbor changed: %v %s", err, data)
+	}
+}
+
+func TestTrackCLIMovesOutRejectsBadPathBeforeApply(t *testing.T) {
+	dir, rules := cliPlatformFile(t, cliDigest("old"))
+	path := filepath.Join(dir, "platform.yaml")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut := runCLI("track", "--fresh", "--write", "--moves-out", filepath.Join(dir, "missing", "moves.json"), "--rules", rules, dir)
+	if code == exitOK {
+		t.Fatal("track accepted a moves-out path in a missing directory")
+	}
+	if !strings.Contains(errOut, "--moves-out") || !strings.Contains(errOut, "no such file or directory") {
+		t.Fatalf("stderr = %s", errOut)
+	}
+	code, _, errOut = runCLI("track", "--fresh", "--write", "--moves-out", rules, "--rules", rules, dir)
+	if code == exitOK {
+		t.Fatal("track accepted moves-out equal to its rules input")
+	}
+	if !strings.Contains(errOut, "--moves-out") || !strings.Contains(errOut, "file exists") {
+		t.Fatalf("stderr = %s", errOut)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("invalid moves-out changed the platform:\n%s", after)
+	}
+	if data, err := os.ReadFile(rules); err != nil || string(data) != "images:\n  - match: quay.io/test/repo\n    digest: index\n" {
+		t.Fatalf("rules input changed: %v %s", err, data)
+	}
+}
+
+func TestTrackCLIListPinsJSONWithoutNetworkOrWrite(t *testing.T) {
+	dir, rules := cliPlatformFile(t, cliDigest("old"))
+	before, err := os.ReadFile(filepath.Join(dir, "platform.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := runCLI("track", "--list-pins-json", "--rules", rules, dir)
+	if code != exitOK {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	var records []map[string]any
+	if err := json.Unmarshal([]byte(out), &records); err != nil {
+		t.Fatalf("pin list is not JSON: %v\n%s", err, out)
+	}
+	if len(records) != 1 || records[0]["kind"] != "platform" || records[0]["name"] != "demo" ||
+		records[0]["image"] != "quay.io/test/repo:10" || records[0]["digest"] != cliDigest("old") ||
+		records[0]["digest_type"] != "index" {
+		t.Fatalf("unexpected pin list: %s", out)
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "platform.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatalf("--list-pins-json changed the platform:\n%s", after)
+	}
+}
+
+func TestTrackCLIMovesOutCreatesOnlyNewFiles(t *testing.T) {
+	configBody, configDigest, manifestBody, amdDigest, indexBody, indexDigest := cliQuayBodies()
+	oldIndexBody := `{"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"digest":"` + amdDigest + `","platform":{"os":"linux","architecture":"amd64"}}],"annotations":{"build":"old"}}`
+	oldDigest := cliDigest(oldIndexBody)
+	mux := cliQuayMux()
+	serveCLIManifest(mux, "10", "application/vnd.oci.image.index.v1+json", indexBody)
+	serveCLIManifest(mux, indexDigest, "application/vnd.oci.image.index.v1+json", indexBody)
+	serveCLIManifest(mux, oldDigest, "application/vnd.oci.image.index.v1+json", oldIndexBody)
+	serveCLIManifest(mux, amdDigest, "application/vnd.oci.image.manifest.v1+json", manifestBody)
+	mux.HandleFunc("/v2/test/repo/blobs/"+configDigest, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(configBody))
+	})
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		mux.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	serveCLIRewrite(t, srv)
+
+	root := t.TempDir()
+	resources := filepath.Join(root, "resources")
+	sub := filepath.Join(resources, "sub")
+	scratch := filepath.Join(root, "scratch")
+	for _, path := range []string{resources, sub, scratch} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rulesPath := filepath.Join(root, "track.yaml")
+	platformPath := filepath.Join(resources, "platform.yaml")
+	workstationPath := filepath.Join(resources, "workstation.yaml")
+	subPinlessPath := filepath.Join(sub, "pinless.yaml")
+	platformBody := `kind: Platform
+metadata:
+  name: demo
+spec:
+  bootc:
+    image: quay.io/test/repo:10
+    # 10 index, resolved 2026-12-24.
+    digest: ` + oldDigest + `
+`
+	rulesBody := "images:\n  - match: quay.io/test/repo\n    digest: index\n"
+	workstationBody := "kind: Workstation\nmetadata:\n  name: demo-workstation\n"
+	subPinlessBody := "kind: Workstation\nmetadata:\n  name: sub-workstation\n"
+	for path, body := range map[string]string{
+		rulesPath:       rulesBody,
+		platformPath:    platformBody,
+		workstationPath: workstationBody,
+		subPinlessPath:  subPinlessBody,
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hardPath := filepath.Join(scratch, "hard.yaml")
+	if err := os.Link(workstationPath, hardPath); err != nil {
+		t.Fatal(err)
+	}
+	symlinkPath := filepath.Join(scratch, "link.yaml")
+	if err := os.Symlink(workstationPath, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+	danglingPath := filepath.Join(scratch, "dangling.json")
+	if err := os.Symlink(filepath.Join(scratch, "missing-target.json"), danglingPath); err != nil {
+		t.Fatal(err)
+	}
+	rulesLink := filepath.Join(scratch, "rules-link")
+	if err := os.Symlink(resources, rulesLink); err != nil {
+		t.Fatal(err)
+	}
+	aliasRules := rulesLink + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "track.yaml"
+	neighborPath := filepath.Join(scratch, "report.json")
+	neighborBody := "sentinel report\n"
+	if err := os.WriteFile(neighborPath, []byte(neighborBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	originals := map[string][]byte{}
+	for _, path := range []string{rulesPath, platformPath, workstationPath, subPinlessPath, neighborPath} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		originals[path] = data
+	}
+	cases := []struct {
+		name     string
+		target   string
+		rulesArg string
+	}{
+		{"platform", platformPath, rulesPath},
+		{"rules", rulesPath, rulesPath},
+		{"rules alias destination", aliasRules, rulesPath},
+		{"rules alias input", rulesPath, aliasRules},
+		{"pinless", workstationPath, rulesPath},
+		{"sub pinless", subPinlessPath, rulesPath},
+		{"hard link", hardPath, rulesPath},
+		{"symlink", symlinkPath, rulesPath},
+		{"dangling symlink", danglingPath, rulesPath},
+		{"trailing separator", neighborPath + string(os.PathSeparator), rulesPath},
+	}
+	for _, tc := range cases {
+		hits = 0
+		code, _, errOut := runCLI("track", "--fresh", "--write", "--moves-out", tc.target, "--rules", tc.rulesArg, resources)
+		if code == exitOK {
+			t.Fatalf("%s: track accepted existing or unsafe moves-out %s", tc.name, tc.target)
+		}
+		if hits != 0 {
+			t.Fatalf("%s: reached the network before rejection: %d requests", tc.name, hits)
+		}
+		if !strings.Contains(errOut, "--moves-out") {
+			t.Fatalf("%s: stderr = %s", tc.name, errOut)
+		}
+		for path, want := range originals {
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != string(want) {
+				t.Fatalf("%s: input %s changed on refusal: %s", tc.name, path, got)
+			}
+		}
+		if info, err := os.Lstat(danglingPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("%s: dangling symlink changed: %v %v", tc.name, info, err)
+		}
+		if _, err := os.Stat(filepath.Join(scratch, "missing-target.json")); !os.IsNotExist(err) {
+			t.Fatalf("%s: dangling symlink target was created: %v", tc.name, err)
+		}
+	}
+
+	literalPath := root + string(os.PathSeparator) + `scratch\report.json`
+	hits = 0
+	code, _, errOut := runCLI("track", "--fresh", "--write", "--moves-out", literalPath, "--rules", rulesPath, resources)
+	if code != exitOK {
+		t.Fatalf("literal backslash output failed: %s", errOut)
+	}
+	if hits == 0 {
+		t.Fatal("literal backslash run did not exercise the movable platform")
+	}
+	if info, err := os.Lstat(literalPath); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("literal backslash file missing: %v %v", info, err)
+	}
+	data, err := os.ReadFile(literalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var moves []map[string]any
+	if err := json.Unmarshal(data, &moves); err != nil || len(moves) != 1 || moves[0]["kind"] != "platform" {
+		t.Fatalf("literal backslash moves JSON = %v\n%s", err, data)
+	}
+	if got, err := os.ReadFile(neighborPath); err != nil || string(got) != neighborBody {
+		t.Fatalf("neighbor changed after literal backslash run: %v %q", err, got)
+	}
+}
+
+func TestTrackCLIMovesOutRemovesEmptyFileBeforeWriteFailure(t *testing.T) {
+	mux := cliQuayMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	serveCLIRewrite(t, srv)
+	root := t.TempDir()
+	resources := filepath.Join(root, "resources")
+	if err := os.MkdirAll(resources, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rulesPath := filepath.Join(root, "track.yaml")
+	platformPath := filepath.Join(resources, "platform.yaml")
+	platformBody := `kind: Platform
+metadata:
+  name: demo
+spec:
+  bootc:
+    image: quay.io/test/repo:10
+    # 10 index, resolved 2026-12-24.
+    digest: ` + cliDigest("missing") + `
+`
+	if err := os.WriteFile(rulesPath, []byte("images:\n  - match: quay.io/test/repo\n    digest: index\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(platformPath, []byte(platformBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(root, "out")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(outDir, "moves.json")
+	code, _, errOut := runCLI("track", "--fresh", "--write", "--moves-out", target, "--rules", rulesPath, resources)
+	if code == exitOK {
+		t.Fatal("track succeeded despite a failed pin lookup")
+	}
+	if !strings.Contains(errOut, "refusing to write") {
+		t.Fatalf("stderr = %s", errOut)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("empty moves-out file was not removed: %v", err)
+	}
+	after, err := os.ReadFile(platformPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != platformBody {
+		t.Fatalf("platform changed on failed run:\n%s", after)
+	}
+}

@@ -82,7 +82,8 @@ func findPlatformPin(doc *yaml.Node, path string) (Pin, bool) {
 	if image.Value == "" || digest.Value == "" {
 		return Pin{}, false
 	}
-	p := Pin{File: path, Kind: ImagePin, Name: mappingScalar(mappingValue(root, "metadata"), "name"), Image: image.Value, Digest: digest.Value}
+	meta := mappingValue(root, "metadata")
+	p := Pin{File: path, Kind: ImagePin, Name: mappingScalar(meta, "name"), DocumentName: mappingScalar(meta, "name"), DocumentKind: "Platform", Image: image.Value, Digest: digest.Value}
 	p.imageScalar = scalar{line: image.Line, style: image.Style}
 	p.digest = scalar{line: digest.Line, style: digest.Style}
 	if _, _, tag, err := splitImageRef(p.Image); err == nil {
