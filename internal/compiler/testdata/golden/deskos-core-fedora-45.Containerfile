@@ -3,7 +3,7 @@
 # Workstation: deskos-core-fedora-45
 # Platform:    fedora-45 (Fedora 45 (Silverblue))
 
-FROM quay.io/deskos/fedora-silverblue:45@sha256:97713afcd2fe077d90837f16736cd147dabf4e399b5a9dddbbfab1c054ffacb7
+FROM quay.io/deskos/fedora-silverblue:45@sha256:23ebbb203c7b7437e29406f62513e17d3ccae9daa77f193a86c5057c7c4078d5
 
 # Directories whose content is image content, not /var state
 RUN set -eu; \
