@@ -40,3 +40,4 @@ kind" while the API now has **fifteen**; the count is in
 | [0029: A platform names the directories its base can leave unlabeled](0029-platforms-name-unlabeled-directories.md) | superseded by 0030 |
 | [0030: Base fixes ship as a reviewed `system_files` tree](0030-base-fixes-are-a-reviewed-tree.md) | accepted |
 | [0031: One build and release contract for Core and an organization](0031-build-and-release-contract.md) | accepted |
+| [0032: Build-time SCAP remediation is an organization's layer](0032-build-time-scap-remediation-is-an-organization-layer.md) | proposed |
