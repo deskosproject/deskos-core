@@ -147,7 +147,9 @@ Plan: [ADR 0010](adr/0010-artifact-evidence-and-supply-chain.md); how-to:
 - [ADR 0012](adr/0012-vulnerability-severity-and-vex-policy.md) blocks on
   Critical, tracks High, and wants every exception as OpenVEX or in
   `tests/supply-chain/exceptions.json`.
-- Later: OpenSCAP records; `TrustPolicy`, `ComplianceProfile`.
+- Build-time OpenSCAP remediation is an organization's layer
+  ([ADR 0032](adr/0032-build-time-scap-remediation-is-an-organization-layer.md),
+  proposed). Later: `TrustPolicy`, `ComplianceProfile`.
 
 ## Milestone 7: release promotion and update UX
 
