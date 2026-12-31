@@ -97,12 +97,16 @@ case "${1:-}" in
         --first="${FREEIPA_FIRST:-DeskOS}" --last="${FREEIPA_LAST:-QA}"; then
       podman exec "$name" ipa user-show "$FREEIPA_USER" >/dev/null
     fi
-    printf '%s\n%s\n' "$FREEIPA_USER_PASSWORD" "$FREEIPA_USER_PASSWORD" \
-      | podman exec -i "$name" ipa passwd "$FREEIPA_USER"
-    # An administrator-set password is expired by policy: the greeter would
-    # authenticate and then demand a change. This check types the password and
-    # expects a session, so move the expiry past the run.
-    podman exec "$name" ipa user-mod "$FREEIPA_USER" --password-expiration=20301231000000Z
+    # An administrator-set password is expired by policy, so the user replaces a temporary one at the first kinit.
+    temp=$(head -c 24 /dev/urandom | base64 | tr -d '/+=')
+    printf '%s\n%s\n' "$temp" "$temp" | podman exec -i "$name" ipa passwd "$FREEIPA_USER"
+    cc=FILE:/tmp/krb5cc_fixture_user
+    printf '%s\n%s\n%s\n' "$temp" "$FREEIPA_USER_PASSWORD" "$FREEIPA_USER_PASSWORD" \
+      | podman exec -i -e KRB5CCNAME="$cc" "$name" kinit "$FREEIPA_USER"
+    # One line on stdin: kinit fails if the KDC still demands a change, as the greeter would.
+    printf '%s\n' "$FREEIPA_USER_PASSWORD" \
+      | podman exec -i -e KRB5CCNAME="$cc" "$name" kinit "$FREEIPA_USER"
+    podman exec "$name" kdestroy -c "$cc"
     ;;
   dns)
     # The installer publishes the A record with the container's bridge address.
