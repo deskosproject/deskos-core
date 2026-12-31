@@ -1,9 +1,9 @@
 # Build-time SCAP remediation: the measured case
 
 CIS Workstation Level 1, applied with `oscap-im` to the CentOS Stream 10 image,
-passes the boot and session checks once a two-value tailoring aligns the screen
-lock with the plan. [ADR 0032](../adr/0032-build-time-scap-remediation-is-an-organization-layer.md)
-holds the decision; this page holds the measurement and how to repeat it.
+passes the boot and session checks. It needs a tailoring that aligns two screen
+lock values with the plan. Decision:
+[ADR 0032](../adr/0032-build-time-scap-remediation-is-an-organization-layer.md).
 
 ## What was measured
 
@@ -58,7 +58,8 @@ session checks pass, and the 21 scan results do not change.
 
 1. Build the image from the rendered context, as in [tests/vm/README.md](../../tests/vm/README.md),
    tagged `localhost/deskos-scap:base`.
-2. Write the tailoring with `autotailor` from `openscap-utils`:
+2. Write the tailoring into the build context, from a CentOS Stream 10
+   container with `openscap-utils` and `scap-security-guide` installed:
 
    ```bash
    autotailor \
@@ -73,6 +74,7 @@ session checks pass, and the 21 scan results do not change.
    ```dockerfile
    FROM localhost/deskos-scap:base
    RUN dnf -y install openscap-utils scap-security-guide && dnf clean all
+   RUN mkdir -p /usr/share/deskos-scap
    COPY cis-l1-deskos.xml /usr/share/deskos-scap/cis-l1-deskos.xml
    RUN oscap-im \
        --tailoring-file /usr/share/deskos-scap/cis-l1-deskos.xml \
@@ -82,8 +84,26 @@ session checks pass, and the 21 scan results do not change.
        /usr/share/xml/scap/ssg/content/ssg-cs10-ds.xml
    ```
 
-4. Build a disk and run `bootcheck.py`, `sessioncheck.py` and
-   `sessioncheck.py --offline` against `ctx/plan.json`.
+4. Build a disk as in [tests/vm/README.md](../../tests/vm/README.md) and run
+   the boot check:
+
+   ```bash
+   python3 tests/vm/bootcheck.py --disk output/qcow2/disk.qcow2 --out boot --expect-splash
+   ```
+
+5. Run the session check, online and offline, against the plan:
+
+   ```bash
+   python3 tests/vm/sessioncheck.py --disk output/qcow2/disk.qcow2 --plan ctx/plan.json --out session
+   ```
+
+   ```bash
+   python3 tests/vm/sessioncheck.py --disk output/qcow2/disk.qcow2 --plan ctx/plan.json --out session-offline --offline
+   ```
+
+The scan table also needs `oscap xccdf eval` with the same profile inside a
+container of each image; the image built from the rendered context carries no
+scanner, so add one to that container first.
 
 ## What is unverified
 

@@ -5,9 +5,10 @@
 ## Context
 
 An organization asked to meet a configuration benchmark wants the image hardened
-at build time. Image mode ships `oscap-im` for that. ADR 0010 keeps OpenSCAP out
-of the compiler and defers `ComplianceProfile`. One case was measured: CIS
-Workstation Level 1 on the CentOS Stream 10 image
+at build time. Image mode ships `oscap-im` for that.
+
+ADR 0010 keeps OpenSCAP out of the compiler and defers `ComplianceProfile`. One
+case was measured: CIS Workstation Level 1 on the CentOS Stream 10 image
 ([build-time-scap.md](../design/build-time-scap.md)).
 
 ## Decision
@@ -18,26 +19,28 @@ context.**
 
 1. **Where.** A Containerfile stage, `FROM` that image, installs
    `openscap-utils` and `scap-security-guide` and runs `oscap-im` with the
-   organization's profile and tailoring file. It runs inside stage 1 of
+   organization's profile and tailoring file.
+2. **When.** The stage runs inside stage 1 of
    [ADR 0031](0031-build-and-release-contract.md). The installed SBOM, the
    comparison and the boot, session and first-boot checks describe the
    remediated image. Stage 2 scans the published digest as before.
-2. **Tailoring.** Where a benchmark value and a plan default set the same key,
+3. **Tailoring.** Where a benchmark value and a plan default set the same key,
    check the rule's operator and limit first. If the plan's value satisfies it,
-   the tailoring sets the benchmark to the plan's value. If it does not, the
-   rule stays failing or becomes a documented exception. A tailoring never
-   relaxes a limit to match a default.
-3. **Locks.** Locks the benchmark adds are the organization's. Core still never
+   the tailoring sets the benchmark to the plan's value.
+4. **No relaxing.** If the plan's value does not satisfy the limit, the rule
+   stays failing or becomes a documented exception. A tailoring never relaxes a
+   limit to match a default.
+5. **Locks.** Locks the benchmark adds are the organization's. Core still never
    locks.
-4. **Records.** The remediation ARF and HTML stay in the image under
+6. **Records.** The remediation ARF and HTML stay in the image under
    `/usr/share/`. The pipeline attaches a scan ARF to the digest beside the
    SBOM. A scan run inside a container is labelled as one. A rule that reads
    the running system is claimed only from a booted machine.
-5. **What an image cannot fix.** Partitioning and mount options belong to the
+7. **What an image cannot fix.** Partitioning and mount options belong to the
    installer. Bootloader and root passwords are credentials and never enter an
    artifact. SSH allow and deny lists are the organization's decision. Each
    stays a documented failure or a tailoring entry.
-6. **Core's part.** `idle-delay` and `lock-delay`, the two defaults the measured
+8. **Core's part.** `idle-delay` and `lock-delay`, the two defaults the measured
    case compared, stay within the CIS Workstation Level 1 limits.
    `ComplianceProfile` stays deferred until a second organization needs the
    same abstraction.
