@@ -101,9 +101,10 @@ session checks pass, and the 21 scan results do not change.
    python3 tests/vm/sessioncheck.py --disk output/qcow2/disk.qcow2 --plan ctx/plan.json --out session-offline --offline
    ```
 
-The scan table also needs `oscap xccdf eval` with the same profile inside a
-container of each image; the image built from the rendered context carries no
-scanner, so add one to that container first.
+For the scan table, run `oscap xccdf eval` inside a container of each image,
+with `OSCAP_PREFERRED_ENGINE=SCE`. The image built from the rendered context has
+no scanner: mount one read-only into its container. The tailored scan also
+takes the tailoring file and the customized profile.
 
 ## What is unverified
 
