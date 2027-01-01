@@ -556,14 +556,16 @@ jobs:
           # it serves idm.example.com and forwards ad.example.com to the DC, so one
           # resolver answers for both realms. The guest reaches 10.89.0.0/24
           # through QEMU's user networking, which NATs to the host.
+          DESKOS_JOIN_PASSWORD="$FREEIPA_PASSWORD" \
+          DESKOS_GDM_PASSWORD="$AD_USER_PASSWORD" \
           python3 tests/vm/sessioncheck.py --mode session \
             --disk "$WORK/output/qcow2/disk.qcow2" --plan ctx/plan.json \
             --out "$WORK/session" --boot-timeout 900 \
             --join-domain idm.example.com --join-realm IDM.EXAMPLE.COM --join-server idm1.idm.example.com \
-            --join-principal admin --join-password "$FREEIPA_PASSWORD" \
+            --join-principal admin \
             --join-user aduser@ad.example.com \
             --join-dns "$IPA_IP" \
-            --gdm-login --gdm-password "$AD_USER_PASSWORD"
+            --gdm-login
 
       - name: Collect evidence
         if: always()

@@ -203,13 +203,15 @@ jobs:
               --out "$WORK/session" --boot-timeout 900
             exit 0
           fi
+          DESKOS_JOIN_PASSWORD="$ADMIN_PASSWORD" \
+          DESKOS_GDM_PASSWORD="$AD_USER_PASSWORD" \
           python3 tests/vm/sessioncheck.py --mode session \
             --disk "$WORK/output/qcow2/disk.qcow2" --plan ctx/plan.json \
             --out "$WORK/session" --boot-timeout 900 \
             --join-kind ad --join-domain ad.example.com --join-realm AD.EXAMPLE.COM \
             --join-server "$AD_SERVER_HOSTNAME" --join-dns 10.0.2.2 \
-            --join-principal Administrator --join-password "$ADMIN_PASSWORD" \
-            --join-user aduser@ad.example.com --gdm-login --gdm-password "$AD_USER_PASSWORD"
+            --join-principal Administrator \
+            --join-user aduser@ad.example.com --gdm-login
 
       - name: Collect evidence
         if: always()
