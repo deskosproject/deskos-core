@@ -63,12 +63,11 @@ type=11,value=io.systemd.credential.binary:<name>=<base64>
 
 The credentials become `tmpfiles.d` entries, extra units and the join's
 `EnvironmentFile`. `sessioncheck.py` reads the join and GDM passwords from
-`DESKOS_JOIN_PASSWORD` and `DESKOS_GDM_PASSWORD`; in the guest, the passwords
-exist only in a root-only `join.env` written at boot, from values generated in
-the job and masked in the log. Realm, principal and password are **runtime
-inputs**;
-`deskosctl render` never sees them, which keeps the compiler deterministic and
-the artifact shareable.
+`DESKOS_JOIN_PASSWORD` and `DESKOS_GDM_PASSWORD`, values generated in the job
+and masked in the log. The guest writes them to a root-only `join.env` at boot,
+and the join service loads that file as its environment. Realm, principal and
+password are **runtime inputs**; `deskosctl render` never sees them, which keeps
+the compiler deterministic and the artifact shareable.
 
 ## Ordering is the whole trick
 
