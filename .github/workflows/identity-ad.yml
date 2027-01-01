@@ -198,20 +198,26 @@ jobs:
           # is the join path; if it still hangs at the splash, the DC's presence
           # or the runner is what breaks the boot.
           if [ "${{ inputs.no_join }}" = "true" ]; then
-            python3 tests/vm/sessioncheck.py --mode session \
-              --disk "$WORK/output/qcow2/disk.qcow2" --plan ctx/plan.json \
-              --out "$WORK/session" --boot-timeout 900
+            (
+              unset ADMIN_PASSWORD AD_USER_PASSWORD
+              python3 tests/vm/sessioncheck.py --mode session \
+                --disk "$WORK/output/qcow2/disk.qcow2" --plan ctx/plan.json \
+                --out "$WORK/session" --boot-timeout 900
+            )
             exit 0
           fi
-          DESKOS_JOIN_PASSWORD="$ADMIN_PASSWORD" \
-          DESKOS_GDM_PASSWORD="$AD_USER_PASSWORD" \
-          python3 tests/vm/sessioncheck.py --mode session \
-            --disk "$WORK/output/qcow2/disk.qcow2" --plan ctx/plan.json \
-            --out "$WORK/session" --boot-timeout 900 \
-            --join-kind ad --join-domain ad.example.com --join-realm AD.EXAMPLE.COM \
-            --join-server "$AD_SERVER_HOSTNAME" --join-dns 10.0.2.2 \
-            --join-principal Administrator \
-            --join-user aduser@ad.example.com --gdm-login
+          (
+            export DESKOS_JOIN_PASSWORD="$ADMIN_PASSWORD"
+            export DESKOS_GDM_PASSWORD="$AD_USER_PASSWORD"
+            unset ADMIN_PASSWORD AD_USER_PASSWORD
+            python3 tests/vm/sessioncheck.py --mode session \
+              --disk "$WORK/output/qcow2/disk.qcow2" --plan ctx/plan.json \
+              --out "$WORK/session" --boot-timeout 900 \
+              --join-kind ad --join-domain ad.example.com --join-realm AD.EXAMPLE.COM \
+              --join-server "$AD_SERVER_HOSTNAME" --join-dns 10.0.2.2 \
+              --join-principal Administrator \
+              --join-user aduser@ad.example.com --gdm-login
+          )
 
       - name: Collect evidence
         if: always()

@@ -43,10 +43,13 @@ does not identify *which* screen it sees and does not test applications.
 
 ## Session check
 
-The same disk through an overlay, with systemd credentials as SMBIOS type 11: a
-`deskos-qa` user with GDM autologin, a script that records what GNOME reports,
-and a unit that writes results and journals to the serial and powers off. Kernel
-arguments and Plymouth are unchanged; this is an **instrumented boot**.
+The same disk through an overlay, with systemd credentials: in every session
+`tmpfiles.extra` travels through QEMU fw_cfg from an ephemeral host file, and
+the other credentials use SMBIOS type 11. A `deskos-qa` user with GDM autologin,
+a script that records what GNOME reports, and a unit that writes results and
+journals to the serial and powers off. Join and GDM passwords are read from
+`DESKOS_JOIN_PASSWORD` and `DESKOS_GDM_PASSWORD`. Kernel arguments and Plymouth
+are unchanged; this is an **instrumented boot**.
 
 ```bash
 python3 tests/vm/sessioncheck.py --disk output/qcow2/disk.qcow2 --plan ctx/plan.json --out session-1
@@ -145,8 +148,10 @@ fails.
 
 ## Transport limits
 
-Instrumentation arrives as systemd credentials over SMBIOS type 11, written by
-`systemd-tmpfiles`. Both drop data in silence, so the harness checks them:
+Instrumentation arrives as systemd credentials: in every session
+`tmpfiles.extra` comes through QEMU fw_cfg from an ephemeral host file, while
+the other credentials use SMBIOS type 11. `systemd-tmpfiles` writes the files.
+Both drop data in silence, so the harness checks them:
 
 - **A `tmpfiles.d` file argument is capped at 4095 B of resolved content.** 4095
   B is written; 4096 B fails with `File name too long`. The largest is 2,980 B

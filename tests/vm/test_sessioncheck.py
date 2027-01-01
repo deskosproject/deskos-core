@@ -1500,6 +1500,20 @@ class SecretArgsTest(unittest.TestCase):
         os.environ.clear()
         os.environ.update(self.environ)
 
+    @staticmethod
+    def smbios_texts(args):
+        prefix = "type=11,value=io.systemd.credential.binary:"
+        texts = []
+        for i, arg in enumerate(args):
+            if arg != "-smbios":
+                continue
+            payload = args[i + 1]
+            if not payload.startswith(prefix):
+                raise AssertionError(payload)
+            name, b64 = payload[len(prefix):].split("=", 1)
+            texts.append((name, base64.b64decode(b64).decode()))
+        return texts
+
     def test_secret_credential_is_file_backed_and_not_in_qemu_args(self):
         secrets = {"join": "join-secret-value", "gdm": "gdm-secret-value"}
         join = dict(JOIN, password=secrets["join"], user_password=secrets["gdm"])
@@ -1509,8 +1523,11 @@ class SecretArgsTest(unittest.TestCase):
         joined = " ".join(args)
         for value in secrets.values():
             self.assertNotIn(value, joined)
-            self.assertNotIn(base64.b64encode(value.encode()).decode(), joined)
-        self.assertNotIn(base64.b64encode(creds["tmpfiles.extra"].encode()).decode(), joined)
+        smbios = self.smbios_texts(args)
+        self.assertTrue(smbios)
+        for name, text in smbios:
+            for value in secrets.values():
+                self.assertNotIn(value, text, name)
         fw = next(a for a in args if a.startswith("name=opt/io.systemd.credentials/tmpfiles.extra,file="))
         self.assertLessEqual(len(fw.split(",", 1)[0].removeprefix("name=")), 55)
         path = fw.split(",file=", 1)[1]
@@ -1623,8 +1640,71 @@ class SecretArgsTest(unittest.TestCase):
             joined = " ".join(captured["args"].extra_qemu)
             for value in secrets.values():
                 self.assertNotIn(value, joined)
-                self.assertNotIn(base64.b64encode(value.encode()).decode(), joined)
+            for name, text in self.smbios_texts(captured["args"].extra_qemu):
+                for value in secrets.values():
+                    self.assertNotIn(value, text, name)
             self.assertIn(f"JOIN_PASSWORD={secrets['join']}", captured["credential"])
             self.assertIn(f"JOIN_USER_PASSWORD={secrets['gdm']}", captured["credential"])
             self.assertFalse(os.path.exists(captured["credential_path"]))
             self.assertFalse(os.path.exists(os.path.dirname(captured["credential_path"])))
+
+    def test_an_online_interrupted_server_close_still_removes_the_credential(self):
+        old_browser = sc.browser_fixture
+        old_run = sc.bootcheck.run
+        try:
+            for interrupt in ("shutdown", "server_close"):
+                with self.subTest(interrupt=interrupt), tempfile.TemporaryDirectory() as tmp:
+                    plan_path = os.path.join(tmp, "plan.json")
+                    with open(plan_path, "w") as f:
+                        json.dump(PLAN, f)
+                    sys.argv = [
+                        "sessioncheck.py", "--mode", "session",
+                        "--disk", "missing.qcow2", "--out", os.path.join(tmp, "out"),
+                        "--plan", plan_path,
+                    ]
+                    os.environ.pop(sc.JOIN_PASSWORD_ENV, None)
+                    os.environ.pop(sc.GDM_PASSWORD_ENV, None)
+
+                    class FakeServer:
+                        def __init__(self):
+                            self.hits = []
+                            self.shutdown_calls = 0
+                            self.close_calls = 0
+
+                        def shutdown(self):
+                            self.shutdown_calls += 1
+                            if interrupt == "shutdown":
+                                raise KeyboardInterrupt
+
+                        def server_close(self):
+                            self.close_calls += 1
+                            if interrupt == "server_close":
+                                raise KeyboardInterrupt
+
+                    server = FakeServer()
+                    captured = {}
+
+                    def fake_fixture():
+                        return server, "http://10.0.2.2:8080/"
+
+                    def fake_run(args):
+                        captured["args"] = args
+                        fw = next(a for a in args.extra_qemu
+                                  if a.startswith("name=opt/io.systemd.credentials/tmpfiles.extra,file="))
+                        path = fw.split(",file=", 1)[1]
+                        captured["path"] = path
+                        self.assertTrue(os.path.exists(path))
+                        raise sc.bootcheck.HarnessError("stop before QEMU")
+
+                    sc.browser_fixture = fake_fixture
+                    sc.bootcheck.run = fake_run
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(KeyboardInterrupt):
+                            sc.main()
+                    self.assertEqual(server.shutdown_calls, 1)
+                    self.assertEqual(server.close_calls, 1)
+                    self.assertFalse(os.path.exists(captured["path"]))
+                    self.assertFalse(os.path.exists(os.path.dirname(captured["path"])))
+        finally:
+            sc.browser_fixture = old_browser
+            sc.bootcheck.run = old_run

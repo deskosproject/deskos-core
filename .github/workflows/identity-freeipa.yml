@@ -174,15 +174,18 @@ jobs:
       - name: Join the identity VM and check the session
         timeout-minutes: 30
         run: |
-          DESKOS_JOIN_PASSWORD="$FREEIPA_PASSWORD" \
-          DESKOS_GDM_PASSWORD="$FREEIPA_USER_PASSWORD" \
-          python3 tests/vm/sessioncheck.py --mode session \
-            --disk "$WORK/output/qcow2/disk.qcow2" --plan ctx/plan.json \
-            --out "$WORK/session" --boot-timeout 900 \
-            --join-domain idm.example.com --join-realm IDM.EXAMPLE.COM --join-server idm1.idm.example.com \
-            --join-principal admin --join-user ipauser \
-            --join-dns 10.0.2.2 \
-            --gdm-login
+          (
+            export DESKOS_JOIN_PASSWORD="$FREEIPA_PASSWORD"
+            export DESKOS_GDM_PASSWORD="$FREEIPA_USER_PASSWORD"
+            unset FREEIPA_PASSWORD FREEIPA_USER_PASSWORD
+            python3 tests/vm/sessioncheck.py --mode session \
+              --disk "$WORK/output/qcow2/disk.qcow2" --plan ctx/plan.json \
+              --out "$WORK/session" --boot-timeout 900 \
+              --join-domain idm.example.com --join-realm IDM.EXAMPLE.COM --join-server idm1.idm.example.com \
+              --join-principal admin --join-user ipauser \
+              --join-dns 10.0.2.2 \
+              --gdm-login
+          )
 
       - name: Collect evidence
         if: always()

@@ -1840,7 +1840,7 @@ def credential_args(creds):
             args += ["-fw_cfg", f"name=opt/io.systemd.credentials/{name},file={path}"]
         return args, directory
     except BaseException:
-        shutil.rmtree(directory, ignore_errors=True)
+        shutil.rmtree(directory)
         raise
 
 
@@ -2728,38 +2728,42 @@ def main():
     if a.mode == "session" and not a.offline:
         server, browser_url = browser_fixture()
 
-    cred_dir = None
     try:
-        extra_qemu, cred_dir = credential_args(credentials(a.mode, a.seed_skel, a.app, skel_rels,
-                                           [d["key"] for d in defaults], dconf_db,
-                                           [[d["schema"], d["key"]] for d in vendor],
-                                           plan.get("artifact", {}).get("enabledExtensions") or [],
-                                           [b["destination"] for b in plan_binaries(plan)],
-                                           browser_url, locks=[l["key"] for l in locks], join=join,
-                                           gdm_user=gdm_user, gdm_login=a.gdm_login,
-                                           font_families=[f["family"] for f in plan_font_families(plan)],
-                                           network_profiles=plan_network_profiles(plan), offline=a.offline))
-        run_args = argparse.Namespace(
-            disk=a.disk, out=a.out, qemu=a.qemu, ovmf_code=a.ovmf_code, ovmf_vars=a.ovmf_vars,
-            memory=a.memory, cpus=a.cpus, boot_timeout=a.boot_timeout, shutdown_timeout=a.shutdown_timeout,
-            interval=a.interval, stable_frames=5, expect_splash=False, hash_disk=True, keep_overlay=False,
-            extra_qemu=extra_qemu,
-            until_serial=MARK_END, guest_powers_off=True, network=not a.offline,
-            keys_on_marker=(
-                [(GDM_READY_MARKER, [gdm_user, gdm_password])] if a.gdm_login
-                else [("DESKOS_QA_LOCKED", LOCK_PASSWORD)] if not gdm_user and join is None
-                else []),
-        )
-        summary = bootcheck.run(run_args)
-    except bootcheck.HarnessError as e:
-        print(f"sessioncheck: {e}", file=sys.stderr)
-        return 2
+        cred_dir = None
+        try:
+            extra_qemu, cred_dir = credential_args(credentials(a.mode, a.seed_skel, a.app, skel_rels,
+                                               [d["key"] for d in defaults], dconf_db,
+                                               [[d["schema"], d["key"]] for d in vendor],
+                                               plan.get("artifact", {}).get("enabledExtensions") or [],
+                                               [b["destination"] for b in plan_binaries(plan)],
+                                               browser_url, locks=[l["key"] for l in locks], join=join,
+                                               gdm_user=gdm_user, gdm_login=a.gdm_login,
+                                               font_families=[f["family"] for f in plan_font_families(plan)],
+                                               network_profiles=plan_network_profiles(plan), offline=a.offline))
+            run_args = argparse.Namespace(
+                disk=a.disk, out=a.out, qemu=a.qemu, ovmf_code=a.ovmf_code, ovmf_vars=a.ovmf_vars,
+                memory=a.memory, cpus=a.cpus, boot_timeout=a.boot_timeout, shutdown_timeout=a.shutdown_timeout,
+                interval=a.interval, stable_frames=5, expect_splash=False, hash_disk=True, keep_overlay=False,
+                extra_qemu=extra_qemu,
+                until_serial=MARK_END, guest_powers_off=True, network=not a.offline,
+                keys_on_marker=(
+                    [(GDM_READY_MARKER, [gdm_user, gdm_password])] if a.gdm_login
+                    else [("DESKOS_QA_LOCKED", LOCK_PASSWORD)] if not gdm_user and join is None
+                    else []),
+            )
+            summary = bootcheck.run(run_args)
+        except bootcheck.HarnessError as e:
+            print(f"sessioncheck: {e}", file=sys.stderr)
+            return 2
+        finally:
+            if cred_dir is not None:
+                shutil.rmtree(cred_dir)
     finally:
         if server is not None:
-            server.shutdown()
-            server.server_close()
-        if cred_dir is not None:
-            shutil.rmtree(cred_dir, ignore_errors=True)
+            try:
+                server.shutdown()
+            finally:
+                server.server_close()
 
     values, journal = parse_serial(os.path.join(a.out, "serial.log"))
     if server is not None:
