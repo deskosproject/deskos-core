@@ -39,6 +39,7 @@ case "${1:-}" in
     ip=${AD_IP:-}
     ip_args=()
     [ -n "$ip" ] && ip_args=(--ip "$ip")
+    export ADMIN_PASSWORD
     podman run -d --name "$name" --hostname "$hostname" --cap-add=SYS_ADMIN \
       --network "$network" "${ip_args[@]}" \
       -p "$bind:53:53/udp" -p "$bind:53:53/tcp" \
@@ -46,7 +47,7 @@ case "${1:-}" in
       -p "$bind:389:389/tcp" -p "$bind:445:445/tcp" \
       -p "$bind:464:464/tcp" -p "$bind:464:464/udp" \
       -p "$bind:636:636/tcp" \
-      -e ADMIN_PASSWORD="$ADMIN_PASSWORD" \
+      -e ADMIN_PASSWORD \
       -e AD_REALM="$realm" \
       -e AD_DOMAIN="$domain" \
       "$AD_IMAGE"

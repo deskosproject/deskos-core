@@ -25,6 +25,7 @@ case "${1:-}" in
   start)
     : "${FREEIPA_IMAGE:?set FREEIPA_IMAGE to the built server image}"
     : "${FREEIPA_PASSWORD:?set FREEIPA_PASSWORD for the throwaway Directory Manager}"
+    export IPA_SERVER_PASSWORD="$FREEIPA_PASSWORD"
     # CentOS Stream 10 server image, built from tests/identity/freeipa. The
     # entrypoint installs the server on first boot inside systemd and writes
     # /run/ipa-ready; the wait below asks for that file, so a failed install is
@@ -63,7 +64,7 @@ case "${1:-}" in
       -e "IPA_SERVER_DOMAIN=$domain" \
       -e "IPA_SERVER_REALM=$realm" \
       -e "IPA_SERVER_IP=$ip" \
-      -e "IPA_SERVER_PASSWORD=$FREEIPA_PASSWORD" \
+      -e IPA_SERVER_PASSWORD \
       "$FREEIPA_IMAGE"
     echo "started; wait for: sudo $0 status"
     ;;
@@ -139,8 +140,7 @@ case "${1:-}" in
       'command -v ipa-adtrust-install >/dev/null || \
          dnf -y install ipa-server-trust-ad || \
          dnf -y install freeipa-server-trust-ad'
-    podman exec "$name" ipa-adtrust-install --unattended --netbios-name=IDM \
-      -a "$FREEIPA_PASSWORD"
+    podman exec "$name" ipa-adtrust-install --unattended --netbios-name=IDM
     # The installer restarts services; a ticket obtained before it can be stale
     # when the next command reaches the API.
     printf '%s\n' "$FREEIPA_PASSWORD" | podman exec -i "$name" kinit admin
