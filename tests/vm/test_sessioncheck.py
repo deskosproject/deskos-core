@@ -1,8 +1,12 @@
 import base64
+import contextlib
 import copy
+import io
 import json
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import urllib.request
@@ -1483,3 +1487,224 @@ class JoinTest(unittest.TestCase):
                                  home_owner="10000:10000")
         self.assertTrue(checks["the session is the directory user"]["pass"])
         self.assertTrue(checks["the login created the home for that user"]["pass"])
+
+class SecretArgsTest(unittest.TestCase):
+    def setUp(self):
+        self.argv = sys.argv
+        self.environ = dict(os.environ)
+        os.environ.pop(sc.JOIN_PASSWORD_ENV, None)
+        os.environ.pop(sc.GDM_PASSWORD_ENV, None)
+
+    def tearDown(self):
+        sys.argv = self.argv
+        os.environ.clear()
+        os.environ.update(self.environ)
+
+    @staticmethod
+    def smbios_texts(args):
+        prefix = "type=11,value=io.systemd.credential.binary:"
+        texts = []
+        for i, arg in enumerate(args):
+            if arg != "-smbios":
+                continue
+            payload = args[i + 1]
+            if not payload.startswith(prefix):
+                raise AssertionError(payload)
+            name, b64 = payload[len(prefix):].split("=", 1)
+            texts.append((name, base64.b64decode(b64).decode()))
+        return texts
+
+    def test_secret_credential_is_file_backed_and_not_in_qemu_args(self):
+        secrets = {"join": "join-secret-value", "gdm": "gdm-secret-value"}
+        join = dict(JOIN, password=secrets["join"], user_password=secrets["gdm"])
+        creds = sc.credentials("session", join=join, gdm_user="qa", gdm_login=True)
+        args, directory = sc.credential_args(creds)
+        self.addCleanup(shutil.rmtree, directory, True)
+        joined = " ".join(args)
+        for value in secrets.values():
+            self.assertNotIn(value, joined)
+        smbios = self.smbios_texts(args)
+        self.assertTrue(smbios)
+        for name, text in smbios:
+            for value in secrets.values():
+                self.assertNotIn(value, text, name)
+        fw = next(a for a in args if a.startswith("name=opt/io.systemd.credentials/tmpfiles.extra,file="))
+        self.assertLessEqual(len(fw.split(",", 1)[0].removeprefix("name=")), 55)
+        path = fw.split(",file=", 1)[1]
+        self.assertEqual(os.path.dirname(path), directory)
+        self.assertEqual(os.stat(directory).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), creds["tmpfiles.extra"])
+        self.assertIn(f"JOIN_PASSWORD={secrets['join']}", creds["tmpfiles.extra"])
+        self.assertIn(f"JOIN_USER_PASSWORD={secrets['gdm']}", creds["tmpfiles.extra"])
+
+    def run_cli_error(self, args, env=None):
+        sys.argv = ["sessioncheck.py", *args]
+        os.environ.pop(sc.JOIN_PASSWORD_ENV, None)
+        os.environ.pop(sc.GDM_PASSWORD_ENV, None)
+        os.environ.update(env or {})
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as caught:
+                sc.main()
+        self.assertEqual(caught.exception.code, 2)
+        return err.getvalue()
+
+    JOIN_ARGS = [
+        "--mode", "journal", "--disk", "x", "--out", "y",
+        "--join-domain", "idm.example.com", "--join-realm", "IDM.EXAMPLE.COM",
+        "--join-server", "idm1.idm.example.com", "--join-principal", "admin",
+        "--join-user", "qa",
+    ]
+
+    def test_missing_join_password_is_an_argparse_error(self):
+        err = self.run_cli_error(self.JOIN_ARGS)
+        self.assertIn("DESKOS_JOIN_PASSWORD", err)
+
+    def test_newline_join_password_is_an_argparse_error(self):
+        err = self.run_cli_error(self.JOIN_ARGS, {sc.JOIN_PASSWORD_ENV: "bad\nvalue"})
+        self.assertIn("DESKOS_JOIN_PASSWORD", err)
+        self.assertIn("newline", err)
+        self.assertNotIn(sc.JOIN_PASSWORD_ENV, os.environ)
+
+    def test_missing_gdm_password_is_an_argparse_error(self):
+        err = self.run_cli_error(["--mode", "journal", "--disk", "x", "--out", "y", "--gdm-login"])
+        self.assertIn("DESKOS_GDM_PASSWORD", err)
+
+    def test_newline_gdm_password_is_an_argparse_error(self):
+        err = self.run_cli_error(
+            ["--mode", "journal", "--disk", "x", "--out", "y", "--gdm-login"],
+            {sc.GDM_PASSWORD_ENV: "bad\rvalue"},
+        )
+        self.assertIn("DESKOS_GDM_PASSWORD", err)
+        self.assertIn("newline", err)
+        self.assertNotIn(sc.GDM_PASSWORD_ENV, os.environ)
+
+    def test_invalid_join_combinations_are_argparse_errors(self):
+        err = self.run_cli_error(
+            ["--mode", "journal", "--disk", "x", "--out", "y",
+             "--join-domain", "idm.example.com", "--join-user", "qa"],
+            {sc.JOIN_PASSWORD_ENV: "secret"},
+        )
+        self.assertIn("go together", err)
+        err = self.run_cli_error(
+            self.JOIN_ARGS + ["--join-gdm", "--gdm-login"],
+            {sc.JOIN_PASSWORD_ENV: "secret", sc.GDM_PASSWORD_ENV: "secret2"},
+        )
+        self.assertIn("alternatives", err)
+
+    def test_main_reads_passwords_from_env_removes_them_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_path = os.path.join(tmp, "plan.json")
+            with open(plan_path, "w") as f:
+                json.dump(PLAN, f)
+            secrets = {"join": "join-secret-value", "gdm": "gdm-secret-value"}
+            sys.argv = [
+                "sessioncheck.py", "--mode", "session", "--offline",
+                "--disk", "missing.qcow2", "--out", os.path.join(tmp, "out"),
+                "--plan", plan_path,
+                "--join-domain", "idm.example.com", "--join-realm", "IDM.EXAMPLE.COM",
+                "--join-server", "idm1.idm.example.com", "--join-principal", "admin",
+                "--join-user", "qa", "--gdm-login",
+            ]
+            os.environ[sc.JOIN_PASSWORD_ENV] = secrets["join"]
+            os.environ[sc.GDM_PASSWORD_ENV] = secrets["gdm"]
+            captured = {}
+            old_run = sc.bootcheck.run
+
+            def fake_run(args):
+                captured["args"] = args
+                captured["env"] = dict(os.environ)
+                fw = next(a for a in args.extra_qemu
+                          if a.startswith("name=opt/io.systemd.credentials/tmpfiles.extra,file="))
+                path = fw.split(",file=", 1)[1]
+                captured["credential_path"] = path
+                with open(path, encoding="utf-8") as f:
+                    captured["credential"] = f.read()
+                self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+                self.assertEqual(os.stat(os.path.dirname(path)).st_mode & 0o777, 0o700)
+                raise sc.bootcheck.HarnessError("stop before QEMU")
+
+            sc.bootcheck.run = fake_run
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc = sc.main()
+            finally:
+                sc.bootcheck.run = old_run
+            self.assertEqual(rc, 2)
+            self.assertFalse(captured["credential_path"].startswith(os.path.join(tmp, "out")))
+            self.assertNotIn(sc.JOIN_PASSWORD_ENV, os.environ)
+            self.assertNotIn(sc.GDM_PASSWORD_ENV, os.environ)
+            self.assertNotIn(sc.JOIN_PASSWORD_ENV, captured["env"])
+            self.assertNotIn(sc.GDM_PASSWORD_ENV, captured["env"])
+            joined = " ".join(captured["args"].extra_qemu)
+            for value in secrets.values():
+                self.assertNotIn(value, joined)
+            for name, text in self.smbios_texts(captured["args"].extra_qemu):
+                for value in secrets.values():
+                    self.assertNotIn(value, text, name)
+            self.assertIn(f"JOIN_PASSWORD={secrets['join']}", captured["credential"])
+            self.assertIn(f"JOIN_USER_PASSWORD={secrets['gdm']}", captured["credential"])
+            self.assertFalse(os.path.exists(captured["credential_path"]))
+            self.assertFalse(os.path.exists(os.path.dirname(captured["credential_path"])))
+
+    def test_an_online_interrupted_server_close_still_removes_the_credential(self):
+        old_browser = sc.browser_fixture
+        old_run = sc.bootcheck.run
+        try:
+            for interrupt in ("shutdown", "server_close"):
+                with self.subTest(interrupt=interrupt), tempfile.TemporaryDirectory() as tmp:
+                    plan_path = os.path.join(tmp, "plan.json")
+                    with open(plan_path, "w") as f:
+                        json.dump(PLAN, f)
+                    sys.argv = [
+                        "sessioncheck.py", "--mode", "session",
+                        "--disk", "missing.qcow2", "--out", os.path.join(tmp, "out"),
+                        "--plan", plan_path,
+                    ]
+                    os.environ.pop(sc.JOIN_PASSWORD_ENV, None)
+                    os.environ.pop(sc.GDM_PASSWORD_ENV, None)
+
+                    class FakeServer:
+                        def __init__(self):
+                            self.hits = []
+                            self.shutdown_calls = 0
+                            self.close_calls = 0
+
+                        def shutdown(self):
+                            self.shutdown_calls += 1
+                            if interrupt == "shutdown":
+                                raise KeyboardInterrupt
+
+                        def server_close(self):
+                            self.close_calls += 1
+                            if interrupt == "server_close":
+                                raise KeyboardInterrupt
+
+                    server = FakeServer()
+                    captured = {}
+
+                    def fake_fixture():
+                        return server, "http://10.0.2.2:8080/"
+
+                    def fake_run(args):
+                        captured["args"] = args
+                        fw = next(a for a in args.extra_qemu
+                                  if a.startswith("name=opt/io.systemd.credentials/tmpfiles.extra,file="))
+                        path = fw.split(",file=", 1)[1]
+                        captured["path"] = path
+                        self.assertTrue(os.path.exists(path))
+                        raise sc.bootcheck.HarnessError("stop before QEMU")
+
+                    sc.browser_fixture = fake_fixture
+                    sc.bootcheck.run = fake_run
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(KeyboardInterrupt):
+                            sc.main()
+                    self.assertEqual(server.shutdown_calls, 1)
+                    self.assertEqual(server.close_calls, 1)
+                    self.assertFalse(os.path.exists(captured["path"]))
+                    self.assertFalse(os.path.exists(os.path.dirname(captured["path"])))
+        finally:
+            sc.browser_fixture = old_browser
+            sc.bootcheck.run = old_run

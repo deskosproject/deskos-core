@@ -2,8 +2,8 @@
 """Instrumented GNOME session check for a DeskOS disk image (Tier B).
 
 The disk is never written: the machine boots a throwaway overlay, and the
-instrumentation arrives as systemd credentials through SMBIOS type 11
-(sysusers.extra, tmpfiles.extra, systemd.extra-unit.*, systemd.unit-dropin.*).
+instrumentation arrives as systemd credentials through SMBIOS type 11 and QEMU
+fw_cfg (sysusers.extra, tmpfiles.extra, systemd.extra-unit.*, systemd.unit-dropin.*).
 They add a test user with GDM autologin, a session script that records the
 GNOME state, and a unit that writes the results and the kernel and Plymouth
 journal to the serial port. Kernel arguments and Plymouth are unchanged, but
@@ -27,12 +27,16 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
+import tempfile
 import threading
 
 import bootcheck
 
 USER, UID = "deskos-qa", 1500
+JOIN_PASSWORD_ENV = "DESKOS_JOIN_PASSWORD"
+GDM_PASSWORD_ENV = "DESKOS_GDM_PASSWORD"
 HOME = f"/var/home/{USER}"
 # The lock probe's password is typed by the harness. It is deliberately not
 # based on the account name: pam_pwquality rejects a password that is. It
@@ -1818,6 +1822,28 @@ def smbios_args(creds):
     return args
 
 
+def credential_args(creds):
+    """Return QEMU arguments and the temporary directory holding secret credentials."""
+    directory = tempfile.mkdtemp(prefix="deskos-sessioncheck-")
+    try:
+        os.chmod(directory, 0o700)
+        args = []
+        for name, value in creds.items():
+            if name != "tmpfiles.extra":
+                args += smbios_args({name: value})
+                continue
+            path = os.path.join(directory, name)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(value)
+            args += ["-fw_cfg", f"name=opt/io.systemd.credentials/{name},file={path}"]
+        return args, directory
+    except BaseException:
+        shutil.rmtree(directory)
+        raise
+
+
 def parse_serial(path):
     with open(path, "rb") as f:
         text = f.read().decode("utf-8", "replace")
@@ -2616,6 +2642,8 @@ def evaluate(values, plan, journal="", skel_rels=(), offline=False, join_user=No
 
 
 def main():
+    join_password = os.environ.pop(JOIN_PASSWORD_ENV, None)
+    gdm_password = os.environ.pop(GDM_PASSWORD_ENV, None)
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--disk", required=True, help="qcow2 disk to boot (never written)")
     p.add_argument("--out", required=True, help="new output directory")
@@ -2632,14 +2660,11 @@ def main():
     p.add_argument("--join-realm", help="FreeIPA realm for the join unit")
     p.add_argument("--join-server", help="FreeIPA server host name for the join unit")
     p.add_argument("--join-principal", help="principal that joins (for example admin)")
-    p.add_argument("--join-password", help="password of the join principal; runtime only")
     p.add_argument("--join-user", help="directory user the join must make resolvable")
     p.add_argument("--join-gdm", action="store_true",
                    help="autologin at GDM as the directory user and check that session")
     p.add_argument("--gdm-login", action="store_true",
                    help="log in at GDM by typing the user and password instead of autologin")
-    p.add_argument("--gdm-password",
-                   help="password the interactive GDM login types; runtime only")
     p.add_argument("--join-kind", choices=("ipa", "ad"), default="ipa",
                    help="which client to run: ipa-client-install or realm (Samba's client)")
     p.add_argument("--join-dns",
@@ -2653,35 +2678,35 @@ def main():
     a = p.parse_args()
     if a.mode == "session" and not a.plan:
         p.error("--plan is required for --mode session")
-    join_values = [a.join_domain, a.join_realm, a.join_server, a.join_principal, a.join_password, a.join_user]
+    join_values = [a.join_domain, a.join_realm, a.join_server, a.join_principal, join_password, a.join_user]
     join = None
     if any(join_values):
         if not all(join_values):
-            p.error("--join-domain, --join-realm, --join-server, --join-principal, --join-password and --join-user go together")
+            p.error("--join-domain, --join-realm, --join-server, --join-principal, DESKOS_JOIN_PASSWORD and --join-user go together")
         for value in join_values:
             if "\n" in value or "\r" in value:
-                p.error("a --join value contains a newline")
+                p.error("a --join value or DESKOS_JOIN_PASSWORD contains a newline")
         join = {
             "kind": a.join_kind,
             "domain": a.join_domain,
             "realm": a.join_realm,
             "server": a.join_server,
             "principal": a.join_principal,
-            "password": a.join_password,
+            "password": join_password,
             "user": a.join_user,
             "dns": a.join_dns,
             # The directory user's own password, for the diagnostic that asks
             # the guest whether it can authenticate that user through a trust.
-            "user_password": a.gdm_password,
+            "user_password": gdm_password,
         }
     if a.join_gdm and not join:
         p.error("--join-gdm needs the --join-* values")
-    if a.gdm_login and not a.gdm_password:
-        p.error("--gdm-login needs --gdm-password")
+    if a.gdm_login and not gdm_password:
+        p.error("--gdm-login needs DESKOS_GDM_PASSWORD")
     if a.gdm_login and a.join_gdm:
         p.error("--gdm-login and --join-gdm are alternatives")
-    if a.gdm_password and ("\n" in a.gdm_password or "\r" in a.gdm_password):
-        p.error("--gdm-password contains a newline")
+    if gdm_password and ("\n" in gdm_password or "\r" in gdm_password):
+        p.error("DESKOS_GDM_PASSWORD contains a newline")
     gdm_user = join["user"] if (join and (a.join_gdm or a.gdm_login)) else (USER if a.gdm_login else None)
     plan = json.load(open(a.plan)) if a.plan else {}
     skel_rels = []
@@ -2703,34 +2728,42 @@ def main():
     if a.mode == "session" and not a.offline:
         server, browser_url = browser_fixture()
 
-    run_args = argparse.Namespace(
-        disk=a.disk, out=a.out, qemu=a.qemu, ovmf_code=a.ovmf_code, ovmf_vars=a.ovmf_vars,
-        memory=a.memory, cpus=a.cpus, boot_timeout=a.boot_timeout, shutdown_timeout=a.shutdown_timeout,
-        interval=a.interval, stable_frames=5, expect_splash=False, hash_disk=True, keep_overlay=False,
-        extra_qemu=smbios_args(credentials(a.mode, a.seed_skel, a.app, skel_rels,
-                                           [d["key"] for d in defaults], dconf_db,
-                                           [[d["schema"], d["key"]] for d in vendor],
-                                           plan.get("artifact", {}).get("enabledExtensions") or [],
-                                           [b["destination"] for b in plan_binaries(plan)],
-                                           browser_url, locks=[l["key"] for l in locks], join=join,
-                                           gdm_user=gdm_user, gdm_login=a.gdm_login,
-                                           font_families=[f["family"] for f in plan_font_families(plan)],
-                                           network_profiles=plan_network_profiles(plan), offline=a.offline)),
-        until_serial=MARK_END, guest_powers_off=True, network=not a.offline,
-        keys_on_marker=(
-            [(GDM_READY_MARKER, [gdm_user, a.gdm_password])] if a.gdm_login
-            else [("DESKOS_QA_LOCKED", LOCK_PASSWORD)] if not gdm_user and join is None
-            else []),
-    )
     try:
-        summary = bootcheck.run(run_args)
-    except bootcheck.HarnessError as e:
-        print(f"sessioncheck: {e}", file=sys.stderr)
-        return 2
+        cred_dir = None
+        try:
+            extra_qemu, cred_dir = credential_args(credentials(a.mode, a.seed_skel, a.app, skel_rels,
+                                               [d["key"] for d in defaults], dconf_db,
+                                               [[d["schema"], d["key"]] for d in vendor],
+                                               plan.get("artifact", {}).get("enabledExtensions") or [],
+                                               [b["destination"] for b in plan_binaries(plan)],
+                                               browser_url, locks=[l["key"] for l in locks], join=join,
+                                               gdm_user=gdm_user, gdm_login=a.gdm_login,
+                                               font_families=[f["family"] for f in plan_font_families(plan)],
+                                               network_profiles=plan_network_profiles(plan), offline=a.offline))
+            run_args = argparse.Namespace(
+                disk=a.disk, out=a.out, qemu=a.qemu, ovmf_code=a.ovmf_code, ovmf_vars=a.ovmf_vars,
+                memory=a.memory, cpus=a.cpus, boot_timeout=a.boot_timeout, shutdown_timeout=a.shutdown_timeout,
+                interval=a.interval, stable_frames=5, expect_splash=False, hash_disk=True, keep_overlay=False,
+                extra_qemu=extra_qemu,
+                until_serial=MARK_END, guest_powers_off=True, network=not a.offline,
+                keys_on_marker=(
+                    [(GDM_READY_MARKER, [gdm_user, gdm_password])] if a.gdm_login
+                    else [("DESKOS_QA_LOCKED", LOCK_PASSWORD)] if not gdm_user and join is None
+                    else []),
+            )
+            summary = bootcheck.run(run_args)
+        except bootcheck.HarnessError as e:
+            print(f"sessioncheck: {e}", file=sys.stderr)
+            return 2
+        finally:
+            if cred_dir is not None:
+                shutil.rmtree(cred_dir)
     finally:
         if server is not None:
-            server.shutdown()
-            server.server_close()
+            try:
+                server.shutdown()
+            finally:
+                server.server_close()
 
     values, journal = parse_serial(os.path.join(a.out, "serial.log"))
     if server is not None:
