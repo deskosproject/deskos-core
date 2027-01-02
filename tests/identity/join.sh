@@ -13,7 +13,8 @@ getent hosts "$IPA_SERVER" >/dev/null 2>&1 || {
   echo "the realm DNS does not resolve $IPA_SERVER" >&2
   exit 1
 }
-ipa-client-install --unattended --force --hostname="${IPA_JOIN_HOSTNAME:-deskos-qa.$IPA_DOMAIN}" \
-  --domain="$IPA_DOMAIN" --realm="$IPA_REALM" \
-  --principal="$IPA_PRINCIPAL" --password="$IPA_PASSWORD" \
-  --mkhomedir --no-ntp --force-join
+printf '%s\n' "$IPA_PASSWORD" |
+  ipa-client-install --unattended --force --hostname="${IPA_JOIN_HOSTNAME:-deskos-qa.$IPA_DOMAIN}" \
+    --domain="$IPA_DOMAIN" --realm="$IPA_REALM" \
+    --principal="$IPA_PRINCIPAL" \
+    --mkhomedir --no-ntp --force-join

@@ -571,9 +571,10 @@ if ! grep -qE "[[:space:]]${REALM_SERVER//./\\.}([[:space:]]|$)" /etc/hosts; the
   printf '10.0.2.2 %s\n' "$REALM_SERVER" >> /etc/hosts
 fi
 join_host="${JOIN_HOSTNAME:-deskos-qa.$REALM_DOMAIN}"
-ipa-client-install --unattended --force --hostname="$join_host" \
+printf '%s\\n' "$JOIN_PASSWORD" |
+  ipa-client-install --unattended --force --hostname="$join_host" \
     --domain="$REALM_DOMAIN" --realm="$REALM_NAME" \
-    --server="$REALM_SERVER" --principal="$JOIN_PRINCIPAL" --password="$JOIN_PASSWORD" \
+    --server="$REALM_SERVER" --principal="$JOIN_PRINCIPAL" \
     --mkhomedir --no-ntp --force-join || exit 1
 /bin/bash /var/lib/deskos-qa/home-context.sh || true
 
