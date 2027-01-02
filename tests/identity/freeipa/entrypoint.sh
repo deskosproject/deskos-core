@@ -39,14 +39,12 @@ if [[ ${1:-} == --configure && $# == 1 ]]; then
         # survives SIGKILL or a container stop.
         touch "$state/installing"
         args=(
-            --unattended
             "--hostname=$IPA_SERVER_HOSTNAME"
             "--domain=$IPA_SERVER_DOMAIN"
             "--realm=$IPA_SERVER_REALM"
-            "--ds-password=$IPA_SERVER_PASSWORD"
-            "--admin-password=$IPA_SERVER_PASSWORD"
             --setup-dns --no-reverse --no-ntp
             --allow-zone-overlap
+            --netbios-name=IDM
         )
         if [[ -n $IPA_SERVER_IP ]]; then
             args+=("--ip-address=$IPA_SERVER_IP")
@@ -59,8 +57,11 @@ if [[ ${1:-} == --configure && $# == 1 ]]; then
         else
             args+=(--no-forwarders)
         fi
-        # Closed stdin and -U: an unexpected prompt must fail, never block CI.
-        ipa-server-install "${args[@]}" </dev/null
+        # Interactive mode reads each password twice, then the continue prompt, from stdin.
+        printf '%s\n%s\n%s\n%s\nyes\n' \
+            "$IPA_SERVER_PASSWORD" "$IPA_SERVER_PASSWORD" \
+            "$IPA_SERVER_PASSWORD" "$IPA_SERVER_PASSWORD" |
+            ipa-server-install "${args[@]}"
         unset args IPA_SERVER_PASSWORD
         rm -f "$state/installing"
     fi

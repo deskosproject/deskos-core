@@ -28,8 +28,8 @@ identity workstation is not published.
 
 Pin the server image you tested; do not float a tag. It runs systemd and
 supports neither privileged mode nor host networking, so the script uses the
-bridge network, publishes the realm ports (80, 88, 389, 443, 464, 636) and
-passes `-U`, because `ipa-server-install` prompts by default.
+bridge network, publishes the realm ports (80, 88, 389, 443, 464, 636), and
+feeds the installer's prompts on stdin.
 
 ```bash
 export FREEIPA_IMAGE='freeipa/freeipa-server@sha256:…'
@@ -99,8 +99,8 @@ and the directory user. Verified 2026-10-27: `join_ok=yes`, `join_sssd=active`,
 phase, the greeter and the home policy run, but no password is typed.
 
 Three details that cost runs:
-- `ipa-server-install` rejects a single-label domain and needs `-U` on a detached
-  container;
+- `ipa-server-install` rejects a single-label domain and reads its prompts from
+  stdin in a detached container;
 - the join unit starts in `init_t`, so it runs the script through `/bin/bash`,
   since a `/var` file is `var_lib_t`;
 - a directory user's home does not exist before first login, so the probes live

@@ -18,13 +18,16 @@ if [ ! -f /var/lib/samba/private/krb5.conf ]; then
   # Debian ships a standalone smb.conf; provision refuses to guess names while
   # a server role it did not choose is configured.
   rm -f /etc/samba/smb.conf
-  samba-tool domain provision \
-    --realm="$realm" \
-    --domain="$domain" \
-    --adminpass="$ADMIN_PASSWORD" \
-    --server-role=dc \
-    --dns-backend=SAMBA_INTERNAL \
-    --option="dns forwarder = 1.1.1.1"
+  # Interactive mode reads the realm, role, forwarder and admin password from stdin.
+  printf '%s\n' "$realm" "$domain" "dc" "SAMBA_INTERNAL" "1.1.1.1" \
+    "$ADMIN_PASSWORD" "$ADMIN_PASSWORD" |
+    samba-tool domain provision \
+      --interactive \
+      --realm="$realm" \
+      --domain="$domain" \
+      --server-role=dc \
+      --dns-backend=SAMBA_INTERNAL \
+      --option="dns forwarder = 1.1.1.1"
   cp /var/lib/samba/private/krb5.conf /etc/krb5.conf
 fi
 
