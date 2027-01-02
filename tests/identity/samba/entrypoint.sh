@@ -18,6 +18,7 @@ if [ ! -f /var/lib/samba/private/krb5.conf ]; then
   # Debian ships a standalone smb.conf; provision refuses to guess names while
   # a server role it did not choose is configured.
   rm -f /etc/samba/smb.conf
+  # Provision takes the admin password only as a flag or a prompt; it is a per-job value in a throwaway container.
   samba-tool domain provision \
     --realm="$realm" \
     --domain="$domain" \

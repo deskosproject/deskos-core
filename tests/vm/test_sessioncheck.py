@@ -1325,6 +1325,12 @@ class JoinTest(unittest.TestCase):
             # The driver is what waits for the client and reports.
             self.assertIn("join-client.sh", sc.join_script())
 
+    def test_the_ipa_client_join_reads_the_password_from_stdin(self):
+        client = sc.join_client_script("ipa")
+        self.assertNotIn("--password", client)
+        self.assertIn("printf '%s\\n' \"$JOIN_PASSWORD\" |", client)
+        self.assertIn('--principal="$JOIN_PRINCIPAL"', client)
+
     def test_a_boot_that_never_reports_still_leaves_evidence(self):
         c = sc.credentials("session", join=JOIN)
         self.assertIn(sc.WATCHDOG_SCRIPT_PATH, c["tmpfiles.extra"])

@@ -266,8 +266,8 @@ jobs:
           test -s /tmp/getent.txt
           # The guide's checklist (10.2) asks that the AD accounts have AES
           # keys; setting the password again after the trust regenerates them.
-          sudo podman exec deskos-ad samba-tool user setpassword aduser \
-            --newpassword="$AD_USER_PASSWORD" >/dev/null
+          printf '%s\n%s\n' "$AD_USER_PASSWORD" "$AD_USER_PASSWORD" |
+            sudo podman exec -i deskos-ad samba-tool user setpassword aduser >/dev/null
           # Section 9.6 of the guide, verbatim: the AD user's TGT, then a service
           # ticket in the IPA realm, and the cross-realm TGT in klist.
           printf '%s\n' "$AD_USER_PASSWORD" |

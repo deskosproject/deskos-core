@@ -38,6 +38,7 @@ if [[ ${1:-} == --configure && $# == 1 ]]; then
         # default.conf can exist before an install has finished; this mark also
         # survives SIGKILL or a container stop.
         touch "$state/installing"
+        # The installer takes these passwords only as flags or prompts; they are per-job values in a throwaway container.
         args=(
             --unattended
             "--hostname=$IPA_SERVER_HOSTNAME"
